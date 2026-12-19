@@ -248,7 +248,9 @@ void Eng::Renderer::InitPipelines() {
         "internal/blit_tsr.vert.glsl",
         "internal/blit_tsr@CATMULL_ROM;ROUNDED_NEIBOURHOOD;TONEMAP;YCoCg;VARIANCE_BOX.frag.glsl");
     blit_tsr_prog_[1] = sh_.FindOrCreateProgram(
-        "internal/blit_tsr.vert.glsl", "internal/blit_tsr@CATMULL_ROM;ROUNDED_NEIBOURHOOD;TONEMAP;YCoCg;LOCKING;VARIANCE_BOX;LUMA_INSTABILITY.frag.glsl");
+        "internal/blit_tsr.vert.glsl",
+        "internal/"
+        "blit_tsr@CATMULL_ROM;ROUNDED_NEIBOURHOOD;TONEMAP;YCoCg;LOCKING;VARIANCE_BOX;LUMA_INSTABILITY.frag.glsl");
     blit_tsr_static_prog_ =
         sh_.FindOrCreateProgram("internal/blit_tsr.vert.glsl", "internal/blit_tsr@STATIC_ACCUMULATION.frag.glsl");
     blit_ssr_prog_ = sh_.FindOrCreateProgram("internal/blit_ssr.vert.glsl", "internal/blit_ssr.frag.glsl");
@@ -412,7 +414,7 @@ void Eng::Renderer::AddBuffersUpdatePass(CommonBuffers &common_buffers, const Pe
             const float tan_angle = tanf(p_list_->env.sun_angle * Ren::Pi<float>() / 360.0f);
             shrd_data.sun_dir =
                 Ren::Vec4f{-p_list_->env.sun_dir[0], -p_list_->env.sun_dir[1], -p_list_->env.sun_dir[2], tan_angle};
-            shrd_data.sun_col = shrd_data.sun_col_point =
+            shrd_data.sun_col = shrd_data.sun_col_point = shrd_data.sun_col_point_sh =
                 Ren::Vec4f{p_list_->env.sun_col[0], p_list_->env.sun_col[1], p_list_->env.sun_col[2], 0.0f};
             if (p_list_->env.sun_angle != 0.0f) {
                 const float radius = tan_angle;
@@ -420,7 +422,7 @@ void Eng::Renderer::AddBuffersUpdatePass(CommonBuffers &common_buffers, const Pe
                 shrd_data.sun_col *= mul;
             }
             const float cos_theta = 1.0f / sqrtf(1.0f + tan_angle * tan_angle);
-            shrd_data.sun_col[3] = shrd_data.sun_col_point[3] = cos_theta;
+            shrd_data.sun_col[3] = shrd_data.sun_col_point[3] = shrd_data.sun_col_point_sh[3] = cos_theta;
             shrd_data.env_col = Ren::Vec4f{p_list_->env.env_col, p_list_->env.env_map_rot};
             if (p_list_->env.env_map_name == "physical_sky") {
                 // Ignore rotation
@@ -1173,9 +1175,10 @@ Eng::FgImgRWHandle Eng::Renderer::AddTSRPass(FrameTextures &frame_textures, cons
             rast_state.viewport[2] = view_state_.out_res[0];
             rast_state.viewport[3] = view_state_.out_res[1];
 
-            const Ren::RenderTarget render_targets[] = {{output, Ren::eLoadOp::DontCare, Ren::eStoreOp::Store},
-                                                        {output_history, Ren::eLoadOp::DontCare, Ren::eStoreOp::Store},
-                                                        {output_luma_hist, Ren::eLoadOp::DontCare, Ren::eStoreOp::Store}};
+            const Ren::RenderTarget render_targets[] = {
+                {output, Ren::eLoadOp::DontCare, Ren::eStoreOp::Store},
+                {output_history, Ren::eLoadOp::DontCare, Ren::eStoreOp::Store},
+                {output_luma_hist, Ren::eLoadOp::DontCare, Ren::eStoreOp::Store}};
 
             const Ren::Binding bindings[] = {
                 {Ren::eBindTarget::TexSampled, TSR::CURR_NEAREST_TEX_SLOT, {color, nearest_sampler_}},
