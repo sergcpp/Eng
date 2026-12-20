@@ -429,16 +429,24 @@ void Eng::DebugFrameUI::DrawDetailed(Gui::Renderer *r) {
         const Gui::Vec2f bounds_min = bbox_min - 2 * view_scale_ * ElementSizePx / Gui::Vec2f(dims_px_[1]),
                          bounds_max = bbox_max + 4 * view_scale_ * ElementSizePx / Gui::Vec2f(dims_px_[1]);
 
-        // prepare resources
-        Ren::SmallVector<int16_t, 256> resources_per_heap[2];
-        uint32_t heap_sizes[2] = {};
+        // prepare resources: one stacked column per distinct heap id (MemAllocators pool count varies)
+        int max_heap = 1;
+        for (const auto &res : back_info_smooth_.resources_info) {
+            max_heap = std::max(max_heap, int(res.heap));
+        }
+        std::vector<Ren::SmallVector<int16_t, 256>> resources_per_heap(size_t(max_heap) + 1);
+        std::vector<uint32_t> heap_sizes(size_t(max_heap) + 1, 0);
         for (int i = 0; i < int(back_info_smooth_.resources_info.size()); ++i) {
             const auto &res = back_info_smooth_.resources_info[i];
-            resources_per_heap[res.heap].push_back(int16_t(i));
-            heap_sizes[res.heap] = std::max(heap_sizes[res.heap], res.offset + res.size);
+            const int h = int(res.heap);
+            resources_per_heap[h].push_back(int16_t(i));
+            heap_sizes[h] = std::max(heap_sizes[h], res.offset + res.size);
         }
 
-        const uint32_t heap_total = heap_sizes[0] + heap_sizes[1];
+        uint32_t heap_total = 0;
+        for (const uint32_t hs : heap_sizes) {
+            heap_total += hs;
+        }
         const float heap_size_y = view_scale_ * HeapScale * float(heap_total) / float(dims_px_[1][1]);
 
         // draw grid
@@ -454,13 +462,13 @@ void Eng::DebugFrameUI::DrawDetailed(Gui::Renderer *r) {
         // draw resources
         Gui::Vec2f origin = Gui::Vec2f{bbox_min[0], bounds_min[1] - heap_size_y};
         for (int frame = 0; frame < 2; ++frame) {
-            for (int j = 0; j < 2; ++j) {
+            for (int j = 0; j < int(resources_per_heap.size()); ++j) {
                 const auto &resources = resources_per_heap[j];
                 for (const int16_t i : resources) {
                     DrawResourceInfo(r, i, frame, origin, font_height_small);
                 }
                 origin[1] += view_scale_ * HeapScale * float(heap_sizes[j]) / float(dims_px_[1][1]);
-                if (j != 1) {
+                if (j + 1 < int(resources_per_heap.size())) {
                     DrawLine(r, Gui::Vec2f{bounds_min[0], origin[1]}, Gui::Vec2f{bounds_max[0], origin[1]},
                              line_width_thin, Gui::ColorBlack);
                 }
