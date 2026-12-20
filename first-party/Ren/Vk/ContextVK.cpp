@@ -547,6 +547,10 @@ int Ren::Context::WriteTimestamp(const bool start) {
     // Recorded into the cb current on the executing path (draw cb in batch/UI, ring cb per job);
     // one per-frame pool, host-wait readback collects across queues.
     VkCommandBuffer cmd_buf = api_->curr_cmd_buf;
+    // No recording cb (frames where nothing opened the UI cb yet): skip, callers handle -1.
+    if (cmd_buf == VK_NULL_HANDLE) {
+        return -1;
+    }
 
     api_->vkCmdWriteTimestamp(cmd_buf, start ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                               api_->query_pools[api_->backend_frame], api_->query_counts[api_->backend_frame]);
@@ -557,6 +561,10 @@ int Ren::Context::WriteTimestamp(const bool start) {
 }
 
 uint64_t Ren::Context::GetTimestampIntervalDurationUs(const int query_beg, const int query_end) const {
+    // Entries recorded without detailed timestamps carry -1; there is no result to read.
+    if (query_beg < 0 || query_end < 0) {
+        return 0;
+    }
     return uint64_t(float(api_->query_results[api_->backend_frame][query_end] -
                           api_->query_results[api_->backend_frame][query_beg]) *
                     api_->phys_device_limits.timestampPeriod / 1000.0f);
