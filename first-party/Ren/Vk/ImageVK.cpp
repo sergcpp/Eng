@@ -97,6 +97,11 @@ bool Ren::Image_Init(const ApiContext &api, ImageMain &img_main, ImageCold &img_
         img_info.usage = to_vk_image_usage(p.usage, p.format);
 
         img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if ((p.flags & eImgFlags::CrossQueue) && api.concurrent_families.size() > 1) {
+            img_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            img_info.queueFamilyIndexCount = uint32_t(api.concurrent_families.size());
+            img_info.pQueueFamilyIndices = api.concurrent_families.data();
+        }
         img_info.samples = VkSampleCountFlagBits(p.samples);
         img_info.flags = (p.flags & eImgFlags::CubeMap) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
 

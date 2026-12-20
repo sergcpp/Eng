@@ -674,12 +674,13 @@ void Ren::Context::ReleaseAnimSequences() {
 }
 
 Ren::BufferHandle Ren::Context::CreateBuffer(const String &name, const eBufType type, const uint32_t initial_size,
-                                             const uint32_t size_alignment, MemAllocators *mem_allocs) {
+                                             const uint32_t size_alignment, MemAllocators *mem_allocs,
+                                             const Bitmask<eBufFlags> flags) {
     BufferHandle ret = buffers_.Emplace();
 
     const auto &[buf_main, buf_cold] = buffers_[ret];
 
-    if (!Buffer_Init(*api_, buf_main, buf_cold, name, type, initial_size, log_, size_alignment, mem_allocs)) {
+    if (!Buffer_Init(*api_, buf_main, buf_cold, name, type, initial_size, log_, size_alignment, mem_allocs, flags)) {
         buffers_.Erase(ret);
         ret = {};
     }

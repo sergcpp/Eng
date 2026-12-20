@@ -264,7 +264,7 @@ class Context {
 
     // Buffers
     BufferHandle CreateBuffer(const String &name, eBufType type, uint32_t initial_size, uint32_t size_alignment = 1,
-                              MemAllocators *mem_allocs = nullptr);
+                              MemAllocators *mem_allocs = nullptr, Bitmask<eBufFlags> flags = {});
     BufferHandle CreateBuffer(const String &name, eBufType type, const BufferMain &buf_main, MemAllocation &&alloc,
                               uint32_t initial_size, uint32_t size_alignment = 1);
     bool ResizeBuffer(BufferHandle handle, uint32_t new_size, bool keep_content = true,

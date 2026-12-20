@@ -64,9 +64,10 @@ uint32_t FindMemoryType(uint32_t search_from, const VkPhysicalDeviceMemoryProper
 
 bool Ren::Buffer_Init(const ApiContext &api, BufferMain &buf_main, BufferCold &buf_cold, String name,
                       const eBufType type, const uint32_t initial_size, ILog *log, const uint32_t size_alignment,
-                      MemAllocators *mem_allocs) {
+                      MemAllocators *mem_allocs, const Bitmask<eBufFlags> flags) {
     buf_cold.name = std::move(name);
     buf_cold.type = type;
+    buf_cold.flags = flags;
     buf_cold.size = 0;
     buf_cold.size_alignment = size_alignment;
     buf_cold.mem_allocs = mem_allocs;
@@ -140,6 +141,11 @@ bool Ren::Buffer_Resize(const ApiContext &api, BufferMain &buf_main, BufferCold 
     buf_create_info.size = VkDeviceSize(new_size);
     buf_create_info.usage = GetVkBufferUsageFlags(api, buf_cold.type);
     buf_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if ((buf_cold.flags & eBufFlags::CrossQueue) && api.concurrent_families.size() > 1) {
+        buf_create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        buf_create_info.queueFamilyIndexCount = uint32_t(api.concurrent_families.size());
+        buf_create_info.pQueueFamilyIndices = api.concurrent_families.data();
+    }
 
     VkBuffer new_buf = {};
     VkResult res = api.vkCreateBuffer(api.device, &buf_create_info, nullptr, &new_buf);

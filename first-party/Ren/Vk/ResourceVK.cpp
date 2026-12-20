@@ -158,7 +158,7 @@ void Ren::TransitionResourceStates(const ApiContext &api, const StoragesRef &sto
 
             auto &new_barrier = buf_barriers.emplace_back();
             new_barrier = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-            new_barrier.srcAccessMask = VKAccessFlagsForState(old_state);
+            new_barrier.srcAccessMask = tr.src_access_none ? 0u : VKAccessFlagsForState(old_state);
             new_barrier.dstAccessMask = VKAccessFlagsForState(tr.new_state);
             new_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             new_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -167,7 +167,9 @@ void Ren::TransitionResourceStates(const ApiContext &api, const StoragesRef &sto
             new_barrier.offset = 0;
             new_barrier.size = VK_WHOLE_SIZE;
 
-            src_stages |= VKPipelineStagesForState(old_state);
+            if (!tr.src_access_none) {
+                src_stages |= VKPipelineStagesForState(old_state);
+            }
             dst_stages |= VKPipelineStagesForState(tr.new_state);
 
             if (tr.update_internal_state) {
@@ -188,7 +190,7 @@ void Ren::TransitionResourceStates(const ApiContext &api, const StoragesRef &sto
 
             auto &new_barrier = img_barriers.emplace_back();
             new_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            new_barrier.srcAccessMask = VKAccessFlagsForState(old_state);
+            new_barrier.srcAccessMask = tr.src_access_none ? 0u : VKAccessFlagsForState(old_state);
             new_barrier.dstAccessMask = VKAccessFlagsForState(tr.new_state);
             new_barrier.oldLayout = VkImageLayout(VKImageLayoutForState(old_state));
             if (tr.new_state != eResState::Discarded) {
@@ -215,7 +217,9 @@ void Ren::TransitionResourceStates(const ApiContext &api, const StoragesRef &sto
             new_barrier.subresourceRange.baseArrayLayer = 0;
             new_barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
 
-            src_stages |= VKPipelineStagesForState(old_state);
+            if (!tr.src_access_none) {
+                src_stages |= VKPipelineStagesForState(old_state);
+            }
             dst_stages |= VKPipelineStagesForState(tr.new_state);
 
             if (tr.update_internal_state) {

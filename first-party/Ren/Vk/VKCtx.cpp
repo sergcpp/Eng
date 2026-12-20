@@ -418,11 +418,12 @@ bool Ren::ApiContext::InitVkInstance(const char *enabled_layers[], const int ena
     instance_info.enabledExtensionCount = number_required_extensions + number_optional_extensions;
     instance_info.ppEnabledExtensionNames = desired_extensions.data();
 
+    // vl > 1 adds GPU-assisted validation (instrumented shaders; vl=2 runs get much slower).
     static const VkValidationFeatureEnableEXT enabled_validation_features[] = {
         VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT, VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT,
         VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT,
         // VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT,
-        //  VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT
+        // VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT
     };
 
     VkValidationFeaturesEXT validation_features = {VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
@@ -500,26 +501,47 @@ bool Ren::ApiContext::InitVkSurface(ILog *log) {
 
 bool Ren::ApiContext::InitVkDevice(const char *enabled_layers[], const int enabled_layers_count,
                                    const int validation_level, ILog *log) {
-    VkDeviceQueueCreateInfo queue_create_infos[2] = {{}, {}};
-    int infos_count = 0;
-    const float queue_priorities[] = {1.0f};
+    // Role-based queue entries: folded compute/transfer roles ride the graphics family's extra
+    // queues; the single-family-no-fold case produces the exact same entry list as before.
+    const bool compute_folded_gfx = (compute_family_index == graphics_family_index);
+    const bool transfer_folded_gfx = (transfer_family_index == graphics_family_index);
+    const bool transfer_folded_compute =
+        (transfer_family_index == compute_family_index && compute_family_index != 0xffffffff);
 
-    if (present_family_index != 0xffffffff) {
-        // present queue
-        queue_create_infos[infos_count] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        queue_create_infos[infos_count].queueFamilyIndex = present_family_index;
-        queue_create_infos[infos_count].queueCount = 1;
-        queue_create_infos[infos_count].pQueuePriorities = queue_priorities;
-        ++infos_count;
+    uint32_t gfx_queue_count = 1;
+    if (compute_folded_gfx) {
+        ++gfx_queue_count;
+    }
+    if (transfer_folded_gfx) {
+        ++gfx_queue_count;
     }
 
-    if (graphics_family_index != present_family_index) {
-        // graphics queue
+    VkDeviceQueueCreateInfo queue_create_infos[4] = {{}, {}, {}, {}};
+    int infos_count = 0;
+    // pQueuePriorities must carry one entry per queue of the entry (folded roles raise the count)
+    const float queue_priorities[3] = {1.0f, 1.0f, 1.0f};
+
+    auto add_queue_info = [&](const uint32_t family, const uint32_t count) {
         queue_create_infos[infos_count] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        queue_create_infos[infos_count].queueFamilyIndex = graphics_family_index;
-        queue_create_infos[infos_count].queueCount = 1;
+        queue_create_infos[infos_count].queueFamilyIndex = family;
+        queue_create_infos[infos_count].queueCount = count;
         queue_create_infos[infos_count].pQueuePriorities = queue_priorities;
         ++infos_count;
+    };
+
+    if (present_family_index != 0xffffffff && present_family_index != graphics_family_index) {
+        add_queue_info(present_family_index, 1);
+        add_queue_info(graphics_family_index, gfx_queue_count);
+    } else {
+        add_queue_info(graphics_family_index, gfx_queue_count);
+    }
+
+    if (compute_family_index != 0xffffffff && !compute_folded_gfx && compute_family_index != present_family_index) {
+        add_queue_info(compute_family_index, transfer_folded_compute ? 2 : 1);
+    }
+    if (transfer_family_index != 0xffffffff && !transfer_folded_gfx && !transfer_folded_compute &&
+        transfer_family_index != present_family_index) {
+        add_queue_info(transfer_family_index, 1);
     }
 
     VkDeviceCreateInfo device_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -851,8 +873,7 @@ bool Ren::ApiContext::ChooseVkPhysicalDevice(std::string_view preferred_device, 
         SmallVector<VkQueueFamilyProperties, 8> queue_family_properties(queue_family_count);
         vkGetPhysicalDeviceQueueFamilyProperties(physical_devices[i], &queue_family_count, &queue_family_properties[0]);
 
-        uint32_t present_family_index = 0xffffffff, graphics_family_index = 0xffffffff,
-                 compute_family_index = 0xffffffff;
+        uint32_t present_family_index = 0xffffffff, graphics_family_index = 0xffffffff;
 
         for (uint32_t j = 0; j < queue_family_count; j++) {
             VkBool32 supports_present = VK_FALSE;
@@ -864,9 +885,6 @@ bool Ren::ApiContext::ChooseVkPhysicalDevice(std::string_view preferred_device, 
                 queue_family_properties[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 present_family_index = j;
                 graphics_family_index = j;
-                if (queue_family_properties[j].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-                    compute_family_index = j;
-                }
                 break;
             } else if (supports_present && queue_family_properties[j].queueCount > 0 &&
                        present_family_index == 0xffffffff) {
@@ -875,9 +893,47 @@ bool Ren::ApiContext::ChooseVkPhysicalDevice(std::string_view preferred_device, 
                        (queue_family_properties[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
                        graphics_family_index == 0xffffffff) {
                 graphics_family_index = j;
-                if (queue_family_properties[j].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+            }
+        }
+
+        // Async-queue roles: prefer dedicated families, fold into the
+        // graphics family's extra queues when that is the only way, disable otherwise.
+        uint32_t compute_family_index = 0xffffffff, compute_queue_index = 0;
+        uint32_t transfer_family_index = 0xffffffff, transfer_queue_index = 0;
+        if (graphics_family_index != 0xffffffff) {
+            for (uint32_t j = 0; j < queue_family_count; ++j) {
+                if (j != graphics_family_index && j != present_family_index &&
+                    queue_family_properties[j].queueCount > 0 &&
+                    (queue_family_properties[j].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                    !(queue_family_properties[j].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
                     compute_family_index = j;
+                    break;
                 }
+            }
+            if (compute_family_index == 0xffffffff && queue_family_properties[graphics_family_index].queueCount > 1) {
+                compute_family_index = graphics_family_index;
+                compute_queue_index = 1;
+            }
+
+            for (uint32_t j = 0; j < queue_family_count; ++j) {
+                if (j != graphics_family_index && j != present_family_index && j != compute_family_index &&
+                    queue_family_properties[j].queueCount > 0 &&
+                    (queue_family_properties[j].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                    !(queue_family_properties[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                    !(queue_family_properties[j].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                    transfer_family_index = j;
+                    break;
+                }
+            }
+            if (transfer_family_index == 0xffffffff && compute_family_index != 0xffffffff &&
+                compute_family_index != graphics_family_index) {
+                // all families support TRANSFER; share the dedicated compute family via a second queue
+                transfer_family_index = compute_family_index;
+                transfer_queue_index = 1;
+            }
+            if (transfer_family_index == 0xffffffff && queue_family_properties[graphics_family_index].queueCount > 1) {
+                transfer_family_index = graphics_family_index;
+                transfer_queue_index = compute_family_index == graphics_family_index ? 2 : 1;
             }
         }
 
@@ -921,6 +977,20 @@ bool Ren::ApiContext::ChooseVkPhysicalDevice(std::string_view preferred_device, 
                 this->present_family_index = present_family_index;
                 this->graphics_family_index = graphics_family_index;
                 this->compute_family_index = compute_family_index;
+                this->compute_queue_index = compute_queue_index;
+                this->transfer_family_index = transfer_family_index;
+                this->transfer_queue_index = transfer_queue_index;
+
+                this->concurrent_families.clear();
+                this->concurrent_families.push_back(graphics_family_index);
+                if (compute_family_index != 0xffffffff && compute_family_index != graphics_family_index) {
+                    this->concurrent_families.push_back(compute_family_index);
+                }
+                if (transfer_family_index != 0xffffffff && transfer_family_index != graphics_family_index &&
+                    transfer_family_index != compute_family_index) {
+                    this->concurrent_families.push_back(transfer_family_index);
+                }
+
                 this->raytracing_supported = (acc_struct_supported && raytracing_supported);
                 this->ray_query_supported = ray_query_supported;
                 this->renderpass_loadstore_none_supported = renderpass_loadstore_none_supported;
@@ -938,6 +1008,22 @@ bool Ren::ApiContext::ChooseVkPhysicalDevice(std::string_view preferred_device, 
     if (!physical_device) {
         log->Error("No physical device detected that can render and present!");
         return false;
+    }
+
+    if (compute_family_index != 0xffffffff) {
+        log->Info("Compute queue: family %u, queue index %u (%s)", compute_family_index, compute_queue_index,
+                  compute_family_index == graphics_family_index ? "folded into graphics family" : "dedicated family");
+    } else {
+        log->Info("Compute queue: disabled (no dedicated family, graphics family has a single queue)");
+    }
+    if (transfer_family_index != 0xffffffff) {
+        log->Info("Transfer queue: family %u, queue index %u (%s)", transfer_family_index, transfer_queue_index,
+                  transfer_family_index == graphics_family_index ? "folded into graphics family"
+                                                                 : transfer_family_index == compute_family_index
+                                                                       ? "shared with compute family"
+                                                                       : "dedicated family");
+    } else {
+        log->Info("Transfer queue: disabled (transfers stay on the graphics queue)");
     }
 
     vkGetPhysicalDeviceMemoryProperties(physical_device, &mem_properties);
@@ -1090,6 +1176,32 @@ bool Ren::ApiContext::InitCommandBuffers(uint32_t family_index, ILog *log) {
         }
     }
 
+    { // async-queue command pools (command buffers are family-bound)
+        if (transfer_family_index != 0xffffffff) {
+            VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            pool_info.queueFamilyIndex = transfer_family_index;
+
+            res = vkCreateCommandPool(device, &pool_info, nullptr, &transfer_command_pool);
+            if (res != VK_SUCCESS) {
+                log->Error("Failed to create transfer command pool!");
+                return false;
+            }
+        }
+
+        if (compute_family_index != 0xffffffff) {
+            VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            pool_info.queueFamilyIndex = compute_family_index;
+
+            res = vkCreateCommandPool(device, &pool_info, nullptr, &compute_command_pool);
+            if (res != VK_SUCCESS) {
+                log->Error("Failed to create compute command pool!");
+                return false;
+            }
+        }
+    }
+
     VkCommandBufferAllocateInfo cmd_buf_alloc_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cmd_buf_alloc_info.commandPool = command_pool;
     cmd_buf_alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -1098,6 +1210,62 @@ bool Ren::ApiContext::InitCommandBuffers(uint32_t family_index, ILog *log) {
     if (res != VK_SUCCESS) {
         log->Error("Failed to create command buffer!");
         return false;
+    }
+
+    { // job-based async execution: per-queue cb rings + per-edge semaphore pool
+        VkCommandBufferAllocateInfo job_alloc = cmd_buf_alloc_info;
+        job_alloc.commandBufferCount = MaxFramesInFlight * MaxJobsPerQueue;
+
+        job_alloc.commandPool = command_pool;
+        res = vkAllocateCommandBuffers(device, &job_alloc, &job_cmd_buf[0][0][0]);
+        if (res != VK_SUCCESS) {
+            log->Error("Failed to create command buffer!");
+            return false;
+        }
+        if (compute_command_pool) {
+            job_alloc.commandPool = compute_command_pool;
+            res = vkAllocateCommandBuffers(device, &job_alloc, &job_cmd_buf[1][0][0]);
+            if (res != VK_SUCCESS) {
+                log->Error("Failed to create command buffer!");
+                return false;
+            }
+        }
+        if (transfer_command_pool) {
+            job_alloc.commandPool = transfer_command_pool;
+            res = vkAllocateCommandBuffers(device, &job_alloc, &job_cmd_buf[2][0][0]);
+            if (res != VK_SUCCESS) {
+                log->Error("Failed to create command buffer!");
+                return false;
+            }
+        }
+
+        job_alloc.commandPool = command_pool;
+        job_alloc.commandBufferCount = MaxFramesInFlight;
+        res = vkAllocateCommandBuffers(device, &job_alloc, job_reset_cb);
+        if (res != VK_SUCCESS) {
+            log->Error("Failed to create command buffer!");
+            return false;
+        }
+
+        VkSemaphoreCreateInfo job_sem_info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (int i = 0; i < MaxFramesInFlight; ++i) {
+            for (int s = 0; s < 2; ++s) {
+                res = vkCreateSemaphore(device, &job_sem_info, nullptr, &job_reset_sem[i][s]);
+                if (res != VK_SUCCESS) {
+                    log->Error("Failed to create semaphore!");
+                    return false;
+                }
+            }
+        }
+        for (int e = 0; e < MaxJobEdges; ++e) {
+            for (int i = 0; i < MaxFramesInFlight; ++i) {
+                res = vkCreateSemaphore(device, &job_sem_info, nullptr, &job_semaphores[e][i]);
+                if (res != VK_SUCCESS) {
+                    log->Error("Failed to create semaphore!");
+                    return false;
+                }
+            }
+        }
     }
 
     { // create fences
@@ -1121,6 +1289,22 @@ bool Ren::ApiContext::InitCommandBuffers(uint32_t family_index, ILog *log) {
             if (res != VK_SUCCESS) {
                 log->Error("Failed to create fence!");
                 return false;
+            }
+        }
+
+        { // async fences: unsignaled - the frame-start wait is gated on a pending submit
+            VkFenceCreateInfo async_fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            for (int i = 0; i < MaxFramesInFlight; i++) {
+                res = vkCreateFence(device, &async_fence_info, nullptr, &compute_fence[i]);
+                if (res != VK_SUCCESS) {
+                    log->Error("Failed to create fence!");
+                    return false;
+                }
+                res = vkCreateFence(device, &async_fence_info, nullptr, &transfer_fence[i]);
+                if (res != VK_SUCCESS) {
+                    log->Error("Failed to create fence!");
+                    return false;
+                }
             }
         }
     }
@@ -1215,9 +1399,13 @@ bool Ren::ApiContext::InitPresentImageViews(ILog *log) {
 }
 
 VkCommandBuffer Ren::ApiContext::BegSingleTimeCommands() const {
+    return BegSingleTimeCommands(temp_command_pool);
+}
+
+VkCommandBuffer Ren::ApiContext::BegSingleTimeCommands(VkCommandPool pool) const {
     VkCommandBufferAllocateInfo alloc_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandPool = temp_command_pool;
+    alloc_info.commandPool = pool;
     alloc_info.commandBufferCount = 1;
 
     VkCommandBuffer command_buf = {};
@@ -1234,6 +1422,10 @@ VkCommandBuffer Ren::ApiContext::BegSingleTimeCommands() const {
 }
 
 void Ren::ApiContext::EndSingleTimeCommands(VkCommandBuffer command_buf) const {
+    EndSingleTimeCommands(command_buf, temp_command_pool, graphics_queue);
+}
+
+void Ren::ApiContext::EndSingleTimeCommands(VkCommandBuffer command_buf, VkCommandPool pool, VkQueue queue) const {
     VkResult res = vkEndCommandBuffer(command_buf);
     assert(res == VK_SUCCESS);
 
@@ -1241,12 +1433,35 @@ void Ren::ApiContext::EndSingleTimeCommands(VkCommandBuffer command_buf) const {
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &command_buf;
 
-    res = vkQueueSubmit(graphics_queue, 1, &submit_info, VK_NULL_HANDLE);
+    res = vkQueueSubmit(queue, 1, &submit_info, VK_NULL_HANDLE);
     assert(res == VK_SUCCESS);
-    res = vkQueueWaitIdle(graphics_queue);
+    res = vkQueueWaitIdle(queue);
     assert(res == VK_SUCCESS);
 
-    vkFreeCommandBuffers(device, temp_command_pool, 1, &command_buf);
+    vkFreeCommandBuffers(device, pool, 1, &command_buf);
+}
+
+void Ren::ApiContext::SubmitOnQueue(VkQueue queue, VkCommandBuffer command_buf,
+                                    Ren::Span<const VkSemaphore> wait_semaphores,
+                                    Ren::Span<const VkSemaphore> signal_semaphores, VkFence fence,
+                                    const VkPipelineStageFlags wait_stage) const {
+    VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit_info.waitSemaphoreCount = uint32_t(wait_semaphores.size());
+    submit_info.pWaitSemaphores = wait_semaphores.data();
+    // pWaitDstStageMask is read as one entry per wait semaphore; a first-of-queue job can wait
+    // on all MaxJobEdges graph edges plus the query-reset semaphore, hence +1.
+    VkPipelineStageFlags wait_stages[MaxJobEdges + 1];
+    for (uint32_t i = 0; i < submit_info.waitSemaphoreCount; ++i) {
+        wait_stages[i] = wait_stage;
+    }
+    submit_info.pWaitDstStageMask = wait_stages;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command_buf;
+    submit_info.signalSemaphoreCount = uint32_t(signal_semaphores.size());
+    submit_info.pSignalSemaphores = signal_semaphores.data();
+
+    const VkResult res = vkQueueSubmit(queue, 1, &submit_info, fence);
+    assert(res == VK_SUCCESS);
 }
 
 void Ren::ApiContext::EndSingleTimeCommands(VkCommandBuffer command_buf, VkFence fence_to_insert) const {

@@ -36,6 +36,8 @@ enum class eBufType : uint8_t {
     _Count
 };
 
+enum class eBufFlags : uint8_t { CrossQueue }; ///< VK: concurrent sharing across queue families
+
 std::string_view TypeName(eType type);
 eType Type(std::string_view name);
 
@@ -66,6 +68,7 @@ struct BufferCold {
     VkDeviceMemory dedicated_mem = {};
 #endif
     eBufType type = eBufType::Undefined;
+    Bitmask<eBufFlags> flags;
     uint32_t size = 0, size_alignment = 1;
     mutable uint8_t *mapped_ptr = nullptr;
     mutable uint32_t mapped_offset = 0xffffffff;
@@ -87,7 +90,8 @@ inline bool operator<(const BufferMain &lhs, const BufferMain &rhs) {
 }
 
 bool Buffer_Init(const ApiContext &api, BufferMain &buf_main, BufferCold &buf_cold, String name, eBufType type,
-                 uint32_t initial_size, ILog *log, uint32_t size_alignment = 1, MemAllocators *mem_allocs = nullptr);
+                 uint32_t initial_size, ILog *log, uint32_t size_alignment = 1, MemAllocators *mem_allocs = nullptr,
+                 Bitmask<eBufFlags> flags = {});
 bool Buffer_Init(const ApiContext &api, BufferCold &buf_cold, String name, eBufType type, MemAllocation &&alloc,
                  uint32_t initial_size, ILog *log, uint32_t size_alignment = 1);
 void Buffer_Destroy(const ApiContext &api, BufferMain &buf_main, BufferCold &buf_cold);

@@ -228,7 +228,12 @@ void Ren::DispatchCompute(const PipelineHandle pipeline, const StoragesRef &stor
                           Span<const Binding> bindings, const void *uniform_data, const int uniform_data_len,
                           DescrMultiPoolAlloc &descr_alloc, ILog *log) {
     const ApiContext &api = descr_alloc.api();
-    const VkCommandBuffer cmd_buf = api.draw_cmd_buf[api.backend_frame];
+    // Must follow the currently active recording buffer (ring cb during job mode), not
+    // draw_cmd_buf: in job mode that buffer may not be begun (or even opened) yet.
+    if (!api.draw_cb_open && !api.job_recording && api.ui_cb_begin_fn) {
+        api.ui_cb_begin_fn(api.ui_cb_begin_user);
+    }
+    const VkCommandBuffer cmd_buf = api.curr_cmd_buf;
     DispatchCompute(cmd_buf, pipeline, storages, grp_count, bindings, uniform_data, uniform_data_len, descr_alloc, log);
 }
 

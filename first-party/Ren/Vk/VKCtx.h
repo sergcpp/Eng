@@ -3,6 +3,7 @@
 #include "../Common.h"
 #include "../MemoryAllocator.h"
 #include "../utils/SmallVector.h"
+#include "../utils/Span.h"
 #include "../utils/SparseStorage.h"
 #include "VK.h"
 
@@ -25,7 +26,12 @@ struct ApiContext {
     VkPhysicalDeviceProperties device_properties = {};
     VkPhysicalDeviceMemoryProperties mem_properties = {};
     VkPipelineCache pipeline_cache = {};
-    uint32_t present_family_index = 0, graphics_family_index = 0, compute_family_index = 0;
+    uint32_t present_family_index = 0, graphics_family_index = 0, compute_family_index = 0xffffffff;
+    // Async-queue roles: 0xffffffff = role disabled; folded roles point at the
+    // graphics/compute family with a queue index > 0 (that family's device entry gets extra queues)
+    uint32_t transfer_family_index = 0xffffffff;
+    uint32_t compute_queue_index = 0, transfer_queue_index = 0;
+    SmallVector<uint32_t, 4> concurrent_families; ///< families for VK_SHARING_MODE_CONCURRENT resources
 
     VkDevice device = {};
     VkExtent2D res = {};
@@ -38,16 +44,55 @@ struct ApiContext {
 
     uint32_t active_present_image = 0;
 
-    VkQueue present_queue = {}, graphics_queue = {}, compute_queue = {};
+    VkQueue present_queue = {}, graphics_queue = {}, compute_queue = {}, transfer_queue = {};
 
     VkCommandPool command_pool = {}, temp_command_pool = {};
+    VkCommandPool transfer_command_pool = {}, compute_command_pool = {};
     VkCommandBuffer draw_cmd_buf[MaxFramesInFlight] = {};
     VkCommandBuffer curr_cmd_buf = {};
+
+    // Slot-reuse fences for the last compute/transfer job of a frame (waited and reset at frame
+    // start before the job command buffers are re-recorded)
+    VkFence compute_fence[MaxFramesInFlight] = {};
+    VkFence transfer_fence[MaxFramesInFlight] = {};
+    bool compute_fence_pending[MaxFramesInFlight] = {};
+    bool transfer_fence_pending[MaxFramesInFlight] = {};
 
     VkSemaphore image_avail_semaphores[MaxFramesInFlight] = {};
     VkSemaphore render_finished_semaphores[MaxFramesInFlight] = {};
     bool render_finished_semaphore_is_set[MaxFramesInFlight] = {};
     VkFence in_flight_fences[MaxFramesInFlight] = {};
+
+    // Intra-frame overlap: per-queue job cb rings [queue][frame][slot] + per-edge semaphore pool;
+    // a compiled graph exceeding the fixed sizes falls back to the single-graphics path.
+    static constexpr int MaxJobsPerQueue = 16;
+    static constexpr int MaxJobEdges = 32;
+    VkCommandBuffer job_cmd_buf[3][MaxFramesInFlight][MaxJobsPerQueue] = {};
+    // Frame-start query-pool reset submit (overlap path): first graphics submit, signaling one
+    // semaphore per async queue, waited by that queue's first job (same-queue order covers the rest).
+    VkCommandBuffer job_reset_cb[MaxFramesInFlight] = {};
+    VkSemaphore job_reset_sem[MaxFramesInFlight][2] = {};
+    VkSemaphore job_semaphores[MaxJobEdges][MaxFramesInFlight] = {};
+    // Slot-reuse fences: the last job submit per async queue carries these; pending flags gate the
+    // frame-start wait (graphics slots are covered by in_flight_fences).
+
+    // Overlap-path state: the backbuffer-writing job records into draw_cmd_buf (the UI submit)
+    // instead of a ring cb, keeping it the only swapchain-touching submit.
+    bool framegraph_job_mode = false;
+    // draw_cmd_buf's layout baseline is captured at its begin, so the framegraph opens it via this
+    // hook exactly where recording starts (backbuffer job / batch loop), never earlier.
+    void (*ui_cb_begin_fn)(void *user) = nullptr;
+    void *ui_cb_begin_user = nullptr;
+    bool draw_cb_open = false;
+    // VK: query index of the frame's GPU-start timestamp, written by ui_cb_begin_fn at cb begin.
+    int gpu_start_query = -1;
+    // Set while a job ring command buffer is current: external recorders must not lazy-open
+    // draw_cmd_buf then (its layout baseline has to stay at the point the jobs stop recording).
+    bool job_recording = false;
+    VkSemaphore job_ui_wait_sems[MaxJobEdges] = {};
+    uint32_t job_ui_wait_count = 0;
+    VkSemaphore job_ui_signal_sems[MaxJobEdges] = {};
+    uint32_t job_ui_signal_count = 0;
 
     VkQueryPool query_pools[MaxFramesInFlight] = {};
     mutable uint32_t query_counts[MaxFramesInFlight] = {};
@@ -299,8 +344,15 @@ struct ApiContext {
     bool InitPresentImageViews(ILog *log);
 
     VkCommandBuffer BegSingleTimeCommands() const;
+    VkCommandBuffer BegSingleTimeCommands(VkCommandPool pool) const;
     void EndSingleTimeCommands(VkCommandBuffer command_buf) const;
     void EndSingleTimeCommands(VkCommandBuffer command_buf, VkFence fence_to_insert) const;
+    void EndSingleTimeCommands(VkCommandBuffer command_buf, VkCommandPool pool, VkQueue queue) const;
+
+    // Submit a command buffer on an arbitrary queue (async-queue paths); null waits/signals allowed
+    void SubmitOnQueue(VkQueue queue, VkCommandBuffer command_buf, Ren::Span<const VkSemaphore> wait_semaphores,
+                       Ren::Span<const VkSemaphore> signal_semaphores, VkFence fence,
+                       VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) const;
 
     ~ApiContext();
 };

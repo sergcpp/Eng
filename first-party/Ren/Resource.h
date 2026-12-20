@@ -88,6 +88,10 @@ struct TransitionInfo {
 
     bool update_internal_state = false;
 
+    // Cross-queue sections: previous accesses are ordered by the submission semaphores and may
+    // belong to stages this queue family does not have - the barrier must not claim them
+    bool src_access_none = false;
+
     TransitionInfo() = default;
     TransitionInfo(const BufferHandle _buf, const eResState _new_state)
         : p_res(_buf), new_state(_new_state), update_internal_state(true) {}

@@ -41,7 +41,7 @@ const eFormat DefaultCompressedRGBA = eFormat::ASTC;
 const eFormat DefaultCompressedRGBA = eFormat::BC3;
 #endif
 
-enum class eImgFlags : uint8_t { NoOwnership, Stub, CubeMap, Array };
+enum class eImgFlags : uint8_t { NoOwnership, Stub, CubeMap, Array, CrossQueue };
 
 enum class eImgUsage : uint8_t { Transfer, Sampled, Storage, RenderTarget };
 

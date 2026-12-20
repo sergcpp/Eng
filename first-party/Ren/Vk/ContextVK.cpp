@@ -105,6 +105,29 @@ Ren::Context::~Context() {
         api_->vkDestroyCommandPool(api_->device, api_->command_pool, nullptr);
         api_->vkDestroyCommandPool(api_->device, api_->temp_command_pool, nullptr);
 
+        for (int i = 0; i < MaxFramesInFlight; ++i) {
+            api_->vkDestroyFence(api_->device, api_->compute_fence[i], nullptr);
+            api_->vkDestroyFence(api_->device, api_->transfer_fence[i], nullptr);
+            for (int s = 0; s < 2; ++s) {
+                if (api_->job_reset_sem[i][s]) {
+                    api_->vkDestroySemaphore(api_->device, api_->job_reset_sem[i][s], nullptr);
+                }
+            }
+        }
+        for (int e = 0; e < ApiContext::MaxJobEdges; ++e) {
+            for (int i = 0; i < MaxFramesInFlight; ++i) {
+                if (api_->job_semaphores[e][i]) {
+                    api_->vkDestroySemaphore(api_->device, api_->job_semaphores[e][i], nullptr);
+                }
+            }
+        }
+        if (api_->transfer_command_pool) {
+            api_->vkDestroyCommandPool(api_->device, api_->transfer_command_pool, nullptr);
+        }
+        if (api_->compute_command_pool) {
+            api_->vkDestroyCommandPool(api_->device, api_->compute_command_pool, nullptr);
+        }
+
         for (size_t i = 0; i < api_->present_image_views.size(); ++i) {
             api_->vkDestroyImageView(api_->device, api_->present_image_views[i], nullptr);
             // api_->vkDestroyImage(api_->device, api_->present_images[i], nullptr);
@@ -217,6 +240,14 @@ bool Ren::Context::Init(const int w, const int h, ILog *log, int validation_leve
         api_->vkGetDeviceQueue(api_->device, api_->present_family_index, 0, &api_->present_queue);
     }
     api_->vkGetDeviceQueue(api_->device, api_->graphics_family_index, 0, &api_->graphics_queue);
+    if (api_->compute_family_index != 0xffffffff) {
+        api_->vkGetDeviceQueue(api_->device, api_->compute_family_index, api_->compute_queue_index,
+                               &api_->compute_queue);
+    }
+    if (api_->transfer_family_index != 0xffffffff) {
+        api_->vkGetDeviceQueue(api_->device, api_->transfer_family_index, api_->transfer_queue_index,
+                               &api_->transfer_queue);
+    }
 
     if (api_->present_family_index != 0xffffffff && !api_->InitPresentImageViews(log)) {
         return false;
@@ -235,6 +266,42 @@ bool Ren::Context::Init(const int w, const int h, ILog *log, int validation_leve
         log_->Info("\tVendor\t\t: %s", it->second);
     }
     log_->Info("\tName\t\t: %s", api_->device_properties.deviceName);
+
+    { // Queue family census
+        uint32_t queue_family_count = 0;
+        api_->vkGetPhysicalDeviceQueueFamilyProperties(api_->physical_device, &queue_family_count, nullptr);
+        SmallVector<VkQueueFamilyProperties, 8> queue_family_properties(queue_family_count);
+        api_->vkGetPhysicalDeviceQueueFamilyProperties(api_->physical_device, &queue_family_count,
+                                                       &queue_family_properties[0]);
+
+        log_->Info("\tQueue families\t: %u (present %u, graphics %u, compute %u)", queue_family_count,
+                   api_->present_family_index, api_->graphics_family_index, api_->compute_family_index);
+        for (uint32_t i = 0; i < queue_family_count; ++i) {
+            const VkQueueFamilyProperties &props = queue_family_properties[i];
+
+            char flags[64] = {};
+            int n = 0;
+            if (props.queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                n += snprintf(flags + n, sizeof(flags) - n, "G ");
+            }
+            if (props.queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                n += snprintf(flags + n, sizeof(flags) - n, "C ");
+            }
+            if (props.queueFlags & VK_QUEUE_TRANSFER_BIT) {
+                n += snprintf(flags + n, sizeof(flags) - n, "T ");
+            }
+            if (props.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) {
+                n += snprintf(flags + n, sizeof(flags) - n, "S ");
+            }
+            if (props.queueFlags & VK_QUEUE_PROTECTED_BIT) {
+                n += snprintf(flags + n, sizeof(flags) - n, "P ");
+            }
+
+            log_->Info("\t  [%u] flags: %-10s queueCount: %u, timestampValidBits: %u", i, flags, props.queueCount,
+                       props.timestampValidBits);
+        }
+    }
+
     log_->Info("============================================================================");
 
     capabilities.hwrt = (api_->raytracing_supported && api_->ray_query_supported);
@@ -467,10 +534,19 @@ void Ren::Context::InsertReadbackMemoryBarrier(CommandBuffer cmd_buf) {
                                0, nullptr, 0, nullptr);
 }
 
-Ren::CommandBuffer Ren::Context::current_cmd_buf() { return api_->curr_cmd_buf; }
+Ren::CommandBuffer Ren::Context::current_cmd_buf() {
+    // External recorders must never see a closed UI cb: begin it on demand (the overlap path
+    // detects the early open and keeps the frame on the batch path).
+    if (!api_->draw_cb_open && !api_->job_recording && api_->ui_cb_begin_fn) {
+        api_->ui_cb_begin_fn(api_->ui_cb_begin_user);
+    }
+    return api_->curr_cmd_buf;
+}
 
 int Ren::Context::WriteTimestamp(const bool start) {
-    VkCommandBuffer cmd_buf = api_->draw_cmd_buf[api_->backend_frame];
+    // Recorded into the cb current on the executing path (draw cb in batch/UI, ring cb per job);
+    // one per-frame pool, host-wait readback collects across queues.
+    VkCommandBuffer cmd_buf = api_->curr_cmd_buf;
 
     api_->vkCmdWriteTimestamp(cmd_buf, start ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                               api_->query_pools[api_->backend_frame], api_->query_counts[api_->backend_frame]);

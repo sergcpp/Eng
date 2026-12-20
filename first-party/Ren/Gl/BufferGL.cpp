@@ -52,9 +52,10 @@ uint32_t GLInternalFormatFromFormat(eFormat format);
 
 bool Ren::Buffer_Init(const ApiContext &api, BufferMain &buf_main, BufferCold &buf_cold, String name,
                       const eBufType type, const uint32_t initial_size, ILog *log, const uint32_t size_alignment,
-                      MemAllocators *mem_allocs) {
+                      MemAllocators *mem_allocs, const Bitmask<eBufFlags> flags) {
     buf_cold.name = std::move(name);
     buf_cold.type = type;
+    buf_cold.flags = flags;
     buf_cold.size = 0;
     buf_cold.size_alignment = size_alignment;
 
