@@ -27,7 +27,7 @@ void Eng::ExSkinning::Execute(const FgContext &fg) {
     const Ren::ProgramMain &pr = storages.programs[pi.prog].first;
 
     if (!p_list_->skin_regions.empty()) {
-        VkCommandBuffer cmd_buf = api.draw_cmd_buf[api.backend_frame];
+        VkCommandBuffer cmd_buf = fg.cmd_buf();
 
         VkDescriptorSetLayout descr_set_layout = pr.descr_set_layouts[0];
         Ren::DescrSizes descr_sizes;

@@ -1,4 +1,4 @@
-#include "FgBuilder.h"
+﻿#include "FgBuilder.h"
 
 #include <Ren/Context.h>
 #include <Ren/DebugMarker.h>
@@ -39,24 +39,36 @@ Ren::DescrMultiPoolAlloc &Eng::FgContext::descr_alloc() const { return ctx_.defa
 
 int Eng::FgContext::backend_frame() const { return ctx_.backend_frame(); }
 
+// The generation check validates the in-order paths (GL has no command buffers, async-off is one
+// queue); the VK overlap path records out of GPU order, so job mode resolves by slot index instead.
 Ren::BufferROHandle Eng::FgContext::AccessROBuffer(const FgBufROHandle handle) const {
-    return buffers_[handle].first.handle;
+    if (!job_execute_) {
+        assert(buffers_.GetGeneration(handle.index) == handle.generation);
+    }
+    return buffers_.GetUnsafe(handle.index).first.handle;
 }
 
 Ren::ImageROHandle Eng::FgContext::AccessROImage(const FgImgROHandle handle) const {
-    return images_[handle].first.handle_to_use;
+    if (!job_execute_) {
+        assert(images_.GetGeneration(handle.index) == handle.generation);
+    }
+    return images_.GetUnsafe(handle.index).first.handle_to_use;
 }
 
 Ren::BufferHandle Eng::FgContext::AccessRWBuffer(const FgBufRWHandle handle) const {
-    assert(buffers_.GetGeneration(handle.index) + 1 == handle.generation);
+    if (!job_execute_) {
+        assert(buffers_.GetGeneration(handle.index) + 1 == handle.generation);
+    }
     buffers_.SetGeneration(handle.index, handle.generation);
-    return buffers_[handle].first.handle;
+    return buffers_.GetUnsafe(handle.index).first.handle;
 }
 
 Ren::ImageHandle Eng::FgContext::AccessRWImage(const FgImgRWHandle handle) const {
-    assert(images_.GetGeneration(handle.index) + 1 == handle.generation);
+    if (!job_execute_) {
+        assert(images_.GetGeneration(handle.index) + 1 == handle.generation);
+    }
     images_.SetGeneration(handle.index, handle.generation);
-    return images_[handle].first.handle_to_use;
+    return images_.GetUnsafe(handle.index).first.handle_to_use;
 }
 
 Ren::FramebufferHandle
@@ -624,12 +636,23 @@ void Eng::FgBuilder::ClearResources_Simple() {
 }
 
 void Eng::FgBuilder::Reset() {
+#if defined(REN_VK_BACKEND)
+    // Graph setup may record into the UI command buffer (creation barriers, image clears), so it
+    // must be open from here on. Steady frames open it later, where Execute starts recording.
+    OpenUiCmdBuf();
+#endif
+
     for (int i = int(nodes_.size()) - 1; i >= 0; --i) {
         alloc_.destroy(nodes_[i]);
     }
     nodes_.clear();
     nodes_data_.clear();
     alloc_.Reset();
+
+    async_nodes_.clear();
+    cross_queue_buffers_.clear();
+    cross_queue_images_.clear();
+    async_fresh_graph_ = false;
 
     for (auto &t : node_timings_) {
         t.clear();
@@ -1367,10 +1390,57 @@ void Eng::FgBuilder::Compile(Ren::Span<const std::variant<FgBufRWHandle, FgImgRW
         }
     }
 
+    // Partition finalizes queue assignments (gating + cross-queue marking); reorder sorts with
+    // the final queues; schedule builds jobs from the sorted order and final assignments.
+    PartitionAsyncNodes();
+    ReorderForOverlap();
+    ScheduleJobs();
+
     alias_order_edges_.assign(reordered_nodes_.size(), Ren::SmallVector<int16_t, 4>{});
 
     PrepareAllocResources();
     PrepareResourceLifetimes();
+
+    // Cross-queue resources with no main-section users would look unused and never get wired;
+    // full-frame lifetimes keep them alive (they are dedicated, so the footprint is harmless)
+    if (!async_nodes_.empty()) {
+        // PrepareAllocResources re-copies history descs from the original image - re-apply the
+        // async nodes' usage contributions after it
+        for (FgNode *a_node : async_nodes_) {
+            for (const FgResource &r : a_node->input_) {
+                if (r.type == eFgResType::Image) {
+                    images_.GetUnsafe(r.opaque_handle.index).second.desc.usage |=
+                        Ren::ImgUsageFromState(r.desired_state);
+                }
+            }
+            for (const FgResource &r : a_node->output_) {
+                if (r.type == eFgResType::Image) {
+                    images_.GetUnsafe(r.opaque_handle.index).second.desc.usage |=
+                        Ren::ImgUsageFromState(r.desired_state);
+                }
+            }
+        }
+
+        const int16_t frame_end = int16_t(reordered_nodes_.size()) - 1;
+        for (const uint16_t bidx : cross_queue_buffers_) {
+            fg_node_range_t &lt = buffers_.GetUnsafe(bidx).second.lifetime;
+            if (!lt.is_used()) {
+                lt.first_write_node = 0;
+                lt.last_write_node = frame_end;
+                lt.first_read_node = 0;
+                lt.last_read_node = frame_end;
+            }
+        }
+        for (const uint16_t iidx : cross_queue_images_) {
+            fg_node_range_t &lt = images_.GetUnsafe(iidx).second.lifetime;
+            if (!lt.is_used()) {
+                lt.first_write_node = 0;
+                lt.last_write_node = frame_end;
+                lt.first_read_node = 0;
+                lt.last_read_node = frame_end;
+            }
+        }
+    }
     // Usage chains are frame-invariant: build once after allocation (history links need
     // handles), before the clear simulations run transitions over them.
     auto build_resource_chains = [this]() {
@@ -1480,10 +1550,496 @@ void Eng::FgBuilder::Compile(Ren::Span<const std::variant<FgBufRWHandle, FgImgRW
     }
 }
 
+// The single place where r_async_queues decides queue placement: declarations stand only if the
+// cvar enables them, otherwise the node is demoted to graphics. Marks cross-queue resources.
+void Eng::FgBuilder::PartitionAsyncNodes() {
+    async_nodes_.clear();
+    cross_queue_buffers_.clear();
+    cross_queue_images_.clear();
+
+#if defined(REN_VK_BACKEND)
+    std::vector<FgNode *> candidates;
+    for (FgNode *node : reordered_nodes_) {
+        if (node->queue_ == eFgQueueType::Graphics) {
+            continue;
+        }
+        const bool enabled = (node->queue_ == eFgQueueType::Transfer && async_queues_ >= 1) ||
+                             (node->queue_ == eFgQueueType::Compute && async_queues_ >= 2);
+        if (!enabled) {
+            if (async_queues_ != 0) {
+                const std::string name(node->name());
+                ctx_.log()->Info("FgBuilder: node '%s' declared on a queue disabled by r_async_queues - graphics",
+                                 name.c_str());
+            }
+            node->queue_ = eFgQueueType::Graphics;
+        } else {
+            candidates.push_back(node);
+        }
+    }
+    if (candidates.empty()) {
+        return;
+    }
+
+    // Job-mode partition: async nodes keep their queues; cross-queue deps become semaphore edges
+    // in ScheduleJobs. They stay in reordered_nodes_ so normal passes gather usage flags/lifetimes.
+    for (FgNode *node : candidates) {
+        async_nodes_.push_back(node);
+    }
+    if (async_nodes_.empty()) {
+        return;
+    }
+
+    // Cross-queue resources: dedicated allocation + CONCURRENT sharing at creation; external
+    // (imported) ones are skipped and must never be touched from an async node.
+    auto mark_cross_queue = [&](const FgResource &r) {
+        if (r.type == eFgResType::Buffer) {
+            FgAllocBufCold &buf = buffers_.GetUnsafe(r.opaque_handle.index).second;
+            if (buf.external) {
+                return;
+            }
+            if (std::find(begin(cross_queue_buffers_), end(cross_queue_buffers_), r.opaque_handle.index) ==
+                end(cross_queue_buffers_)) {
+                cross_queue_buffers_.push_back(r.opaque_handle.index);
+            }
+        } else if (r.type == eFgResType::Image) {
+            FgAllocImgCold &img = images_.GetUnsafe(r.opaque_handle.index).second;
+            if (img.external) {
+                return;
+            }
+            if (std::find(begin(cross_queue_images_), end(cross_queue_images_), r.opaque_handle.index) ==
+                end(cross_queue_images_)) {
+                cross_queue_images_.push_back(r.opaque_handle.index);
+            }
+        }
+    };
+    int n_compute = 0, n_transfer = 0;
+    for (FgNode *a_node : async_nodes_) {
+        for (const FgResource &r : a_node->input_) {
+            mark_cross_queue(r);
+        }
+        for (const FgResource &r : a_node->output_) {
+            mark_cross_queue(r);
+        }
+        if (a_node->queue_ == eFgQueueType::Compute) {
+            ++n_compute;
+        } else {
+            ++n_transfer;
+        }
+    }
+
+    ctx_.log()->Info("FgBuilder: async section: %d node(s) (transfer %d, compute %d)", int(async_nodes_.size()),
+                     n_transfer, n_compute);
+
+    async_fresh_graph_ = true;
+#endif
+}
+
+// Overlap reorder: within each levelization level (same-level nodes are incomparable), float
+// cross-queue producers first so the scheduler's post-producer split opens a wider overlap window.
+void Eng::FgBuilder::ReorderForOverlap() {
+#if defined(REN_VK_BACKEND)
+    if (async_nodes_.empty() || reordered_nodes_.empty()) {
+        return;
+    }
+
+    const int n = int(reordered_nodes_.size());
+    std::vector<int> levels;
+    ComputeNodeLevels(levels);
+
+    std::vector<int16_t> pos_by_index(nodes_.size(), -1);
+    std::vector<int16_t> lvl_by_index(nodes_.size(), 0);
+    for (int i = 0; i < n; ++i) {
+        pos_by_index[reordered_nodes_[i]->index_] = int16_t(i);
+        lvl_by_index[reordered_nodes_[i]->index_] = int16_t(levels[i]);
+    }
+
+    auto is_cross_queue_producer = [this](const FgNode *node) -> bool {
+        for (const FgResource &r : node->output_) {
+            const FgAllocRes *res = nullptr;
+            if (r.type == eFgResType::Buffer) {
+                res = &buffers_.GetUnsafe(r.opaque_handle.index).second;
+            } else if (r.type == eFgResType::Image) {
+                res = &images_.GetUnsafe(r.opaque_handle.index).second;
+            }
+            if (!res) {
+                continue;
+            }
+            for (const fg_node_slot_t &slot : res->read_in_nodes) {
+                if (nodes_[slot.node_index]->queue_ != node->queue_) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Level order, producers first within each level (same-level nodes are incomparable, so the
+    // within-level reordering is topologically safe). Robust to the incoming order.
+    std::stable_sort(begin(reordered_nodes_), end(reordered_nodes_), [&](FgNode *a, FgNode *b) {
+        const int la = levels[pos_by_index[a->index_]];
+        const int lb = levels[pos_by_index[b->index_]];
+        if (la != lb) {
+            return la < lb;
+        }
+        return is_cross_queue_producer(a) && !is_cross_queue_producer(b);
+    });
+
+    // ASAP hoist: a cross-queue producer's signal fires only at its job's submit end, so bubble
+    // graphics producers left past nodes that cannot order them (deps/conflicts/feeds checks).
+    auto cross_queue_consumers = [this](const FgNode *node, std::vector<uint32_t> &out) {
+        out.clear();
+        for (const FgResource &r : node->output_) {
+            const FgAllocRes *res = nullptr;
+            if (r.type == eFgResType::Buffer) {
+                res = &buffers_.GetUnsafe(r.opaque_handle.index).second;
+            } else if (r.type == eFgResType::Image) {
+                res = &images_.GetUnsafe(r.opaque_handle.index).second;
+            }
+            if (!res) {
+                continue;
+            }
+            for (const fg_node_slot_t &slot : res->read_in_nodes) {
+                if (nodes_[slot.node_index]->queue_ != node->queue_) {
+                    out.push_back(slot.node_index);
+                }
+            }
+        }
+    };
+    auto resource_conflict = [](const FgNode &a, const FgNode &b) {
+        for (int li = 0; li < 2; ++li) {
+            const Ren::SmallVector<FgResource, 16> &la = li ? a.output_ : a.input_;
+            for (int lj = 0; lj < 2; ++lj) {
+                const Ren::SmallVector<FgResource, 16> &lb = lj ? b.output_ : b.input_;
+                for (const FgResource &ra : la) {
+                    for (const FgResource &rb : lb) {
+                        if (ra.type == rb.type && ra.opaque_handle.index == rb.opaque_handle.index &&
+                            (ra.desired_state != rb.desired_state || Ren::IsRWState(ra.desired_state) ||
+                             Ren::IsRWState(rb.desired_state))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    std::vector<uint32_t> consumers;
+    std::vector<char> feeds(nodes_.size(), 0), p_closure(nodes_.size(), 0), seen(nodes_.size(), 0);
+    auto dep_closure = [&](uint32_t root, std::vector<char> &mark) {
+        std::vector<uint32_t> stack{root};
+        mark[root] = 1;
+        while (!stack.empty()) {
+            const FgNode *node = nodes_[stack.back()];
+            stack.pop_back();
+            for (const int16_t d : node->depends_on_nodes_) {
+                if (!mark[d]) {
+                    mark[d] = 1;
+                    stack.push_back(d);
+                }
+            }
+        }
+    };
+    for (int i = 1; i < n; ++i) {
+        FgNode *const producer = reordered_nodes_[i];
+        if (producer->queue_ != eFgQueueType::Graphics) {
+            continue;
+        }
+        cross_queue_consumers(producer, consumers);
+        if (consumers.empty()) {
+            continue;
+        }
+        // Benefit test: hoist only when the producer is the async consumer's bottleneck (all the
+        // consumer's other deps sit at lower levels); otherwise the hoist only delays what it passes.
+        std::fill(begin(p_closure), end(p_closure), 0);
+        dep_closure(producer->index_, p_closure);
+        bool benefit = false;
+        for (const uint32_t c : consumers) {
+            std::fill(begin(seen), end(seen), 0);
+            dep_closure(c, seen);
+            int hi = -1;
+            for (size_t k = 0; k < nodes_.size(); ++k) {
+                if (seen[k] && !p_closure[k] && k != size_t(c)) {
+                    hi = std::max(hi, int(lvl_by_index[k]));
+                }
+            }
+            if (int(lvl_by_index[producer->index_]) > hi) {
+                benefit = true;
+                break;
+            }
+        }
+        if (!benefit) {
+            continue;
+        }
+        // Mark transitive producers of the async consumers - hoisting past them is pointless.
+        std::fill(begin(feeds), end(feeds), 0);
+        std::vector<uint32_t> stack = consumers;
+        for (const uint32_t c : consumers) {
+            feeds[c] = 1;
+        }
+        while (!stack.empty()) {
+            const FgNode *node = nodes_[stack.back()];
+            stack.pop_back();
+            for (const int16_t d : node->depends_on_nodes_) {
+                if (!feeds[d]) {
+                    feeds[d] = 1;
+                    stack.push_back(d);
+                }
+            }
+        }
+
+        for (int j = i; j > 0; --j) {
+            FgNode *const prev = reordered_nodes_[j - 1];
+            bool dep = false;
+            for (const int16_t d : producer->depends_on_nodes_) {
+                if (d == int16_t(prev->index_)) {
+                    dep = true;
+                    break;
+                }
+            }
+            if (dep || feeds[prev->index_] || resource_conflict(*producer, *prev)) {
+                break;
+            }
+            std::swap(reordered_nodes_[j - 1], reordered_nodes_[j]);
+        }
+    }
+#endif
+}
+
+// Intra-frame overlap scheduler: split each queue's passes into jobs (submit units) at cross-queue
+// dependency edges; jobs on different queues with no edge between them can overlap on the GPU.
+void Eng::FgBuilder::ScheduleJobs() {
+    jobs_.clear();
+    job_edges_.clear();
+    job_order_.clear();
+
+#if defined(REN_VK_BACKEND)
+    // Jobs are only executed on the overlap path; with no async nodes the single graphics
+    // submit runs the whole graph, so skip job construction entirely.
+    if (async_nodes_.empty() || reordered_nodes_.empty()) {
+        return;
+    }
+
+    // Per-queue sequences in dependency order
+    std::vector<std::vector<FgNode *>> seq(3);
+    for (FgNode *node : reordered_nodes_) {
+        seq[size_t(node->queue_)].push_back(node);
+    }
+
+    // Cross-queue dependency edges: a consumer reading a resource whose immediate writer sits on
+    // a different queue. Producer job signals, consumer job waits.
+    std::vector<std::pair<FgNode *, FgNode *>> edges;
+    for (FgNode *node : reordered_nodes_) {
+        for (const FgResource &r : node->input_) {
+            const int16_t writer_idx = FindPreviousWrittenInNode(r);
+            if (writer_idx < 0) {
+                continue;
+            }
+            FgNode *const writer = nodes_[writer_idx];
+            if (writer == node || writer->queue_ == node->queue_) {
+                continue;
+            }
+            bool found = false;
+            for (const auto &e : edges) {
+                if (e.first == writer && e.second == node) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                edges.emplace_back(writer, node);
+            }
+        }
+    }
+
+    // Job boundaries per queue: after each producer (signal point), before each consumer (wait)
+    for (int q = 0; q < 3; ++q) {
+        std::vector<FgNode *> &qseq = seq[q];
+        if (qseq.empty()) {
+            continue;
+        }
+        const eFgQueueType qtype = eFgQueueType(q);
+
+        std::vector<int> pos_by_index(nodes_.size(), -1);
+        for (int i = 0; i < int(qseq.size()); ++i) {
+            pos_by_index[qseq[i]->index_] = i;
+        }
+
+        std::vector<int> bounds;
+        bounds.push_back(0);
+        for (const auto &[producer, consumer] : edges) {
+            if (producer->queue_ == qtype) {
+                bounds.push_back(pos_by_index[producer->index_] + 1);
+            }
+            if (consumer->queue_ == qtype) {
+                bounds.push_back(pos_by_index[consumer->index_]);
+            }
+        }
+        bounds.push_back(int(qseq.size()));
+        std::sort(bounds.begin(), bounds.end());
+        bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+
+        for (int b = 0; b + 1 < int(bounds.size()); ++b) {
+            FgJob job;
+            job.queue = qtype;
+            for (int i = bounds[b]; i < bounds[b + 1]; ++i) {
+                job.nodes.push_back(qseq[i]);
+            }
+            jobs_.push_back(std::move(job));
+        }
+    }
+
+    // Map nodes to jobs, attach edges
+    std::vector<int> job_of_node(nodes_.size(), -1);
+    for (int j = 0; j < int(jobs_.size()); ++j) {
+        for (FgNode *n : jobs_[j].nodes) {
+            job_of_node[n->index_] = j;
+        }
+    }
+    for (const auto &[producer, consumer] : edges) {
+        const int pj = job_of_node[producer->index_];
+        const int cj = job_of_node[consumer->index_];
+        if (pj < 0 || cj < 0 || pj == cj) {
+            continue;
+        }
+        const int ei = int(job_edges_.size());
+        job_edges_.push_back({pj, cj});
+        jobs_[cj].waits.push_back(ei);
+        jobs_[pj].signals.push_back(ei);
+    }
+
+    // Cross-queue reader ordering: unordered readers of a shared image desync the state tracker's
+    // oldLayout (VUID-oldLayout-01197), so chain consecutive reader jobs across queues by index.
+    {
+        // Buffers rely on the W->R edges above alone; the invariant is that no async node writes
+        // a buffer an earlier job reads (WAR). Extend this pass before declaring such a node.
+        ctx_.log()->Info("FgBuilder: order-pass over %zu cross-queue image(s)", cross_queue_images_.size());
+        for (const uint16_t img_idx : cross_queue_images_) {
+            const FgAllocImgCold &img = images_.GetUnsafe(img_idx).second;
+            std::vector<int> reader_jobs; // distinct accessing jobs (read+write), levelized order
+            {
+                std::vector<int> pos_by_index(nodes_.size(), -1);
+                for (int i = 0; i < int(reordered_nodes_.size()); ++i) {
+                    pos_by_index[reordered_nodes_[i]->index_] = i;
+                }
+                std::vector<std::pair<int, int>> acc; // (levelized pos, job) per access
+                auto col = [&](const Ren::SmallVector<fg_node_slot_t, 32> &slots) {
+                    for (const fg_node_slot_t &s : slots) {
+                        const int j = job_of_node[s.node_index];
+                        if (j >= 0) {
+                            acc.emplace_back(pos_by_index[s.node_index], j);
+                        }
+                    }
+                };
+                col(img.written_in_nodes);
+                col(img.read_in_nodes);
+                std::sort(acc.begin(), acc.end());
+                std::vector<bool> seen(jobs_.size(), false);
+                for (const auto &a : acc) {
+                    if (!seen[a.second]) {
+                        seen[a.second] = true;
+                        reader_jobs.push_back(a.second);
+                    }
+                }
+            }
+            if (reader_jobs.size() < 2) {
+                continue;
+            }
+            bool multi_queue = false;
+            for (size_t i = 1; i < reader_jobs.size(); ++i) {
+                if (jobs_[reader_jobs[i]].queue != jobs_[reader_jobs[0]].queue) {
+                    multi_queue = true;
+                    break;
+                }
+            }
+            if (!multi_queue) {
+                continue;
+            }
+            for (size_t i = 0; i + 1 < reader_jobs.size(); ++i) {
+                const int ja = reader_jobs[i], jb = reader_jobs[i + 1];
+                if (jobs_[ja].queue == jobs_[jb].queue) {
+                    continue; // per-queue chain already orders these
+                }
+                bool connected = false;
+                for (const auto &e : job_edges_) {
+                    if ((e.producer_job == ja && e.consumer_job == jb) ||
+                        (e.producer_job == jb && e.consumer_job == ja)) {
+                        connected = true;
+                        break;
+                    }
+                }
+                if (connected) {
+                    continue;
+                }
+                const int ei = int(job_edges_.size());
+                job_edges_.push_back({ja, jb});
+                jobs_[jb].waits.push_back(ei);
+                jobs_[ja].signals.push_back(ei);
+            }
+        }
+    }
+
+    // Topological job order: cross-queue data edges (semaphore) + same-queue pass order
+    // (submits to one queue run in submission order; ordering-only, no semaphore).
+    std::vector<int> indeg(jobs_.size(), 0);
+    std::vector<std::vector<int>> succ(jobs_.size());
+    for (const auto &e : job_edges_) {
+        ++indeg[e.consumer_job];
+        succ[e.producer_job].push_back(e.consumer_job);
+    }
+    {
+        int prev_of_queue[3] = {-1, -1, -1};
+        for (int j = 0; j < int(jobs_.size()); ++j) {
+            const int q = int(jobs_[j].queue);
+            if (prev_of_queue[q] != -1) {
+                ++indeg[j];
+                succ[prev_of_queue[q]].push_back(j);
+            }
+            prev_of_queue[q] = j;
+        }
+    }
+    std::vector<int> order;
+    std::vector<int> ready;
+    for (int j = 0; j < int(jobs_.size()); ++j) {
+        if (indeg[j] == 0) {
+            ready.push_back(j);
+        }
+    }
+    while (!ready.empty()) {
+        const int j = ready.back();
+        ready.pop_back();
+        order.push_back(j);
+        for (const int s : succ[j]) {
+            if (--indeg[s] == 0) {
+                ready.push_back(s);
+            }
+        }
+    }
+    // A well-formed graph is a DAG; a stuck node would mean a cycle (unschedulable).
+    assert(order.size() == jobs_.size());
+    job_order_ = std::move(order);
+
+    ctx_.log()->Info("FgBuilder: schedule: %d job(s), %d edge(s)", int(jobs_.size()), int(job_edges_.size()));
+    for (const int j : job_order_) {
+        const FgJob &job = jobs_[j];
+        std::string names;
+        for (FgNode *n : job.nodes) {
+            if (!names.empty()) {
+                names += ", ";
+            }
+            names += std::string(n->name());
+        }
+        ctx_.log()->Info("  job %d [%s] %u node(s): %s | waits %d, signals %d", j,
+                         job.queue == eFgQueueType::Compute   ? "compute"
+                         : job.queue == eFgQueueType::Transfer ? "transfer"
+                                                               : "graphics",
+                         job.nodes.size(), names.c_str(), int(job.waits.size()), int(job.signals.size()));
+    }
+#endif
+}
+
 void Eng::FgBuilder::Execute() {
     OPTICK_EVENT();
-
-    Ren::DebugMarker exec_marker(ctx_.api(), ctx_.current_cmd_buf(), "Eng::FgBuilder::Execute");
 
     const Ren::StoragesRef &storages = ctx_.storages();
 
@@ -1524,11 +2080,27 @@ void Eng::FgBuilder::Execute() {
     rast_state_.Apply();
 #endif
 
+#if defined(REN_VK_BACKEND)
+    // Overlap path: submit the scheduled per-queue jobs. Falls through to the single-graphics
+    // batch loop when no async nodes exist or the job graph exceeds the fixed ring limits.
+    if (TryExecuteJobs()) {
+        return;
+    }
+#endif
+
+#if defined(REN_VK_BACKEND)
+    // Batch path: open draw_cmd_buf here (no current_cmd_buf() may precede TryExecuteJobs - it
+    // lazy-opens the UI cb and would force every frame onto this path).
+    OpenUiCmdBuf();
+#endif
+
+    Ren::DebugMarker exec_marker(ctx_.api(), ctx_.current_cmd_buf(), "Eng::FgBuilder::Execute");
+
     node_timings_[ctx_.backend_frame()].clear();
     // Write timestamp at the beginning of execution
     const int query_beg = ctx_.WriteTimestamp(true);
 
-    const bool DetailedTimestamps = (ctx_.validation_level() > 0);
+    const bool DetailedTimestamps = (ctx_.validation_level() > 0 || detailed_timestamps_);
 
     for (size_t b = 0; b < batch_starts_.size(); ++b) {
         const int run_beg = batch_starts_[b];
@@ -1568,6 +2140,7 @@ void Eng::FgBuilder::Execute() {
             // Start timestamp
             node_timing_t &node_interval = node_timings_[ctx_.backend_frame()].emplace_back();
             node_interval.name = cur_node->name();
+            node_interval.node = cur_node;
             if (DetailedTimestamps) {
                 node_interval.query_beg = ctx_.WriteTimestamp(true);
             }
@@ -1793,7 +2366,7 @@ void Eng::FgBuilder::HandleResourceTransition(const FgResource &res,
                                               Ren::SmallVectorImpl<Ren::TransitionInfo> &res_transitions,
                                               Ren::Bitmask<Ren::eStage> &src_stages,
                                               Ren::Bitmask<Ren::eStage> &dst_stages,
-                                              Ren::SmallVectorImpl<const void*> &seen) {
+                                              Ren::SmallVectorImpl<const void*> &seen, const bool src_access_none) {
     const Ren::StoragesRef &storages = ctx_.storages();
 
     for (const FgResource *next_res = res.next_use; next_res; next_res = next_res->next_use) {
@@ -1804,8 +2377,8 @@ void Eng::FgBuilder::HandleResourceTransition(const FgResource &res,
     }
 
     if (res.type == eFgResType::Buffer) {
-        const FgAllocBufMain *fgbuf_main = &buffers_[FgBufROHandle{res.opaque_handle}].first;
-        FgAllocBufCold *fgbuf_cold = &buffers_[FgBufRWHandle{res.opaque_handle}].second;
+        const FgAllocBufMain *fgbuf_main = &buffers_.GetUnsafe(res.opaque_handle.index).first;
+        FgAllocBufCold *fgbuf_cold = &buffers_.GetUnsafe(res.opaque_handle.index).second;
 
         if (fgbuf_cold->alias_of != -1) {
             fgbuf_main = &buffers_.GetUnsafe(fgbuf_cold->alias_of).first;
@@ -1853,12 +2426,13 @@ void Eng::FgBuilder::HandleResourceTransition(const FgResource &res,
             dst_stages |= res.stages;
             fgbuf_cold->used_in_stages = {};
             res_transitions.emplace_back(fgbuf_main->handle, res.desired_state);
+            res_transitions.back().src_access_none = src_access_none;
         }
 
         fgbuf_cold->used_in_stages |= res.stages;
     } else if (res.type == eFgResType::Image) {
-        const FgAllocImgMain *fgimg_main = &images_[FgImgROHandle{res.opaque_handle}].first;
-        FgAllocImgCold *fgimg_cold = &images_[FgImgRWHandle{res.opaque_handle}].second;
+        const FgAllocImgMain *fgimg_main = &images_.GetUnsafe(res.opaque_handle.index).first;
+        FgAllocImgCold *fgimg_cold = &images_.GetUnsafe(res.opaque_handle.index).second;
 
         if (fgimg_cold->alias_of != -1) {
             fgimg_main = &images_.GetUnsafe(fgimg_cold->alias_of).first;
@@ -1906,6 +2480,7 @@ void Eng::FgBuilder::HandleResourceTransition(const FgResource &res,
             dst_stages |= res.stages;
             fgimg_cold->used_in_stages = {};
             res_transitions.emplace_back(fgimg_main->handle_to_use, res.desired_state);
+            res_transitions.back().src_access_none = src_access_none;
         }
 
         fgimg_cold->used_in_stages |= res.stages;

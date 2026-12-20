@@ -118,7 +118,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             uniform_params.img_size = Ren::Vec2u{view_state_.ren_res};
             uniform_params.frame_index = view_state_.frame_index;
 
-            DispatchCompute(pi_shadow_classify_, fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_classify_, fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -195,7 +195,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             RTShadowDebug::Params uniform_params;
             uniform_params.img_size = Ren::Vec2u(view_state_.ren_res[0], view_state_.ren_res[1]);
 
-            DispatchCompute(pi_shadow_debug_, fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_debug_, fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
 
@@ -241,7 +241,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             RTShadowPrepareMask::Params uniform_params;
             uniform_params.img_size = Ren::Vec2u(view_state_.ren_res[0], view_state_.ren_res[1]);
 
-            DispatchCompute(pi_shadow_prepare_mask_, fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_prepare_mask_, fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -349,7 +349,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             uniform_params.inv_img_size =
                 1.0f / Ren::Vec2f{float(view_state_.ren_res[0]), float(view_state_.ren_res[1])};
 
-            DispatchCompute(pi_shadow_classify_tiles_, fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_classify_tiles_, fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -413,7 +413,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             uniform_params.img_size = Ren::Vec2u{view_state_.ren_res};
             uniform_params.inv_img_size = 1.0f / Ren::Vec2f{view_state_.ren_res};
 
-            DispatchCompute(pi_shadow_filter_[0], fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_filter_[0], fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -477,7 +477,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             uniform_params.img_size = Ren::Vec2u{view_state_.ren_res};
             uniform_params.inv_img_size = 1.0f / Ren::Vec2f{view_state_.ren_res};
 
-            DispatchCompute(pi_shadow_filter_[1], fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_filter_[1], fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -541,7 +541,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             uniform_params.img_size = Ren::Vec2u(view_state_.ren_res[0], view_state_.ren_res[1]);
             uniform_params.inv_img_size = 1.0f / Ren::Vec2f{view_state_.ren_res};
 
-            DispatchCompute(pi_shadow_filter_[2], fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_shadow_filter_[2], fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -617,7 +617,7 @@ Eng::FgImgRWHandle Eng::Renderer::AddHQSunShadowsPasses(const CommonBuffers &com
             uniform_params.softness_factor /= 2.0f * p_list_->sun_shadow_bounds;
             uniform_params.softness_factor *= 0.5f * float(SUN_SHADOW_RES);
 
-            DispatchCompute(pi_sun_shadows_[1], fg.storages(), grp_count, bindings, &uniform_params,
+            DispatchCompute(fg.cmd_buf(), pi_sun_shadows_[1], fg.storages(), grp_count, bindings, &uniform_params,
                             sizeof(uniform_params), fg.descr_alloc(), fg.log());
         });
     }
@@ -695,8 +695,8 @@ Eng::FgImgRWHandle Eng::Renderer::AddLQSunShadowsPass(const CommonBuffers &commo
         uniform_params.softness_factor /= 2.0f * p_list_->sun_shadow_bounds;
         uniform_params.softness_factor *= 0.5f * float(SUN_SHADOW_RES);
 
-        DispatchCompute(pi_sun_shadows_[0], fg.storages(), grp_count, bindings, &uniform_params, sizeof(uniform_params),
-                        fg.descr_alloc(), fg.log());
+        DispatchCompute(fg.cmd_buf(), pi_sun_shadows_[0], fg.storages(), grp_count, bindings, &uniform_params,
+                        sizeof(uniform_params), fg.descr_alloc(), fg.log());
     });
 
     return shadow_final;

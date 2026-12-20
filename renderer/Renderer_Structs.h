@@ -316,6 +316,10 @@ struct render_settings_t {
     eVolQuality vol_quality = eVolQuality::High;
     eTransparencyQuality transparency_quality = eTransparencyQuality::High;
 
+    // r_async_queues: 0 = off, 1 = transfer, 2 = transfer + compute; VK only, default on.
+    // Not part of operator==/operator&= - changes go through invalidate_framegraph().
+    int8_t async_queues = 2;
+
     float resolution_scale = 1.0f;
 
     eDebugRT debug_rt = eDebugRT::Off;

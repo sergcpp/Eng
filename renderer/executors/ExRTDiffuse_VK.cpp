@@ -31,7 +31,7 @@ void Eng::ExRTDiffuse::Execute_HWRT(const FgContext &fg) {
     const Ren::ApiContext &api = fg.ren_ctx().api();
     const Ren::StoragesRef &storages = fg.storages();
 
-    VkCommandBuffer cmd_buf = api.draw_cmd_buf[api.backend_frame];
+    VkCommandBuffer cmd_buf = fg.cmd_buf();
 
     const Ren::Binding bindings[] = {{Ren::eBindTarget::UBuf, BIND_UB_SHARED_DATA_BUF, unif_sh_data},
                                      {Ren::eBindTarget::TexSampled, RTDiffuse::DEPTH_TEX_SLOT, {depth, 1}},

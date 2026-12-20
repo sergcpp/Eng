@@ -30,6 +30,296 @@ void insert_sorted(Ren::SmallVectorImpl<Eng::FgResHandle> &vec, const Eng::FgRes
 }
 } // namespace FgBuilderInternal
 
+// Resets the per-frame Viewer-coordination flags and runs the overlap path when the graph has
+// async nodes that fit the fixed job rings; false => caller falls through to the batch loop.
+bool Eng::FgBuilder::TryExecuteJobs() {
+    Ren::ApiContext &api = ctx_.api();
+    api.framegraph_job_mode = false;
+    job_execute_ = false;
+    api.job_ui_wait_count = 0;
+    api.job_ui_signal_count = 0;
+
+    if (async_nodes_.empty()) {
+        overlap_path_active_ = false;
+        return false;
+    }
+    // Job-mode submit discipline (UI-cb open hook, backbuffer-job waits) is app-integration: harnesses
+    // that begin draw_cmd_buf manually stay on the batch path.
+    if (!api.ui_cb_begin_fn) {
+        overlap_path_active_ = false;
+        return false;
+    }
+    // Overlap requires draw_cmd_buf still closed here: an early open baselines its layouts
+    // before the job buffers' transitions exist. Such frames fall back to the batch path.
+    if (api.draw_cb_open) {
+        if (overlap_path_active_) {
+            overlap_path_active_ = false;
+            ctx_.log()->Warning("FgBuilder: overlap path paused - draw command buffer was opened before the framegraph");
+        } else if (!overlap_bail_logged_) {
+            overlap_bail_logged_ = true;
+            ctx_.log()->Warning(
+                "FgBuilder: %d async job(s) scheduled, but the draw command buffer was already opened by a "
+                "pre-framegraph recorder (texture/scene uploads) - running batch",
+                int(jobs_.size()));
+        }
+        return false;
+    }
+    // An incomplete topological order means the constraint graph has a cycle (unschedulable);
+    // fall back to the single-graphics path rather than under-submit jobs.
+    if (job_order_.size() != jobs_.size()) {
+        if (!overlap_bail_logged_) {
+            overlap_bail_logged_ = true;
+            ctx_.log()->Warning("FgBuilder: job graph has a scheduling cycle - running on graphics");
+        }
+        return false;
+    }
+
+    int per_queue[3] = {0, 0, 0};
+    for (const FgJob &job : jobs_) {
+        ++per_queue[int(job.queue)];
+    }
+    // Need >=1 graphics job: the last one is the backbuffer writer, recorded into draw_cmd_buf
+    // alongside the UI (which carries the swapchain acquire wait + leading barrier).
+    bool jobs_fit = per_queue[0] >= 1 && per_queue[0] <= Ren::ApiContext::MaxJobsPerQueue &&
+                    per_queue[1] <= Ren::ApiContext::MaxJobsPerQueue &&
+                    per_queue[2] <= Ren::ApiContext::MaxJobsPerQueue &&
+                    int(job_edges_.size()) <= Ren::ApiContext::MaxJobEdges;
+    // A device without a dedicated family has no queue (or job command buffers) for it.
+    if (per_queue[1] > 0 && !api.compute_queue) {
+        jobs_fit = false;
+    }
+    if (per_queue[2] > 0 && !api.transfer_queue) {
+        jobs_fit = false;
+    }
+    if (!jobs_fit) {
+        if (!overlap_bail_logged_) {
+            overlap_bail_logged_ = true;
+            ctx_.log()->Warning("FgBuilder: job graph not schedulable on available queues - running on graphics");
+        }
+        return false;
+    }
+
+    if (!overlap_path_active_) {
+        overlap_path_active_ = true;
+        overlap_bail_logged_ = false;
+        ctx_.log()->Info("FgBuilder: overlap path active (jobs submitted on dedicated queues)");
+    }
+    ExecuteJobs();
+    return true;
+}
+
+// Overlap execution: each job records into its queue's ring cb, submitted in topological order,
+// cross-queue deps as per-edge binary semaphores; only the backbuffer job + UI touch the swapchain.
+void Eng::FgBuilder::OpenUiCmdBuf() {
+    Ren::ApiContext &api = ctx_.api();
+    if (api.draw_cb_open || !api.ui_cb_begin_fn) {
+        return;
+    }
+    api.ui_cb_begin_fn(api.ui_cb_begin_user);
+}
+
+void Eng::FgBuilder::ExecuteJobs() {
+    Ren::ApiContext &api = ctx_.api();
+    const int bfe = ctx_.backend_frame();
+
+    api.framegraph_job_mode = true;
+    job_execute_ = true;
+    api.job_ui_wait_count = 0;
+    api.job_ui_signal_count = 0;
+    node_timings_[bfe].clear();
+
+    // Rebuild boundary: old-graph submits never signaled the new readiness semaphores - graphics
+    // idle suffices because every scheduled job chains into the backbuffer job through edges.
+    if (async_fresh_graph_) {
+        api.vkQueueWaitIdle(api.graphics_queue);
+        async_fresh_graph_ = false;
+    }
+
+    // The last job of each async queue carries that queue's slot-reuse fence; the last graphics
+    // job writes the backbuffer and is recorded into draw_cmd_buf (the UI submit).
+    int last_compute_job = -1, last_transfer_job = -1, bb_job = -1;
+    for (const int j : job_order_) {
+        if (jobs_[j].queue == eFgQueueType::Compute) {
+            last_compute_job = j;
+        } else if (jobs_[j].queue == eFgQueueType::Transfer) {
+            last_transfer_job = j;
+        } else {
+            bb_job = j;
+        }
+    }
+
+    // Query-pool reset must precede every query write across queues: submitted FIRST on graphics
+    // (ring + draw cb via same-queue order; compute/transfer wait the sems - see VKCtx.h).
+    {
+        bool reset_needed[2] = {false, false}; // [0]=compute, [1]=transfer
+        for (const FgJob &job : jobs_) {
+            if (job.queue == eFgQueueType::Compute) {
+                reset_needed[0] = true;
+            } else if (job.queue == eFgQueueType::Transfer) {
+                reset_needed[1] = true;
+            }
+        }
+
+        VkCommandBuffer rcb = api.job_reset_cb[bfe];
+        const VkResult reset_res = api.vkResetCommandBuffer(rcb, 0);
+        assert(reset_res == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        const VkResult begin_res = api.vkBeginCommandBuffer(rcb, &begin_info);
+        assert(begin_res == VK_SUCCESS);
+        api.vkCmdResetQueryPool(rcb, api.query_pools[bfe], 0, Ren::MaxTimestampQueries);
+        const VkResult end_res = api.vkEndCommandBuffer(rcb);
+        assert(end_res == VK_SUCCESS);
+        VkSemaphore reset_sems[2];
+        uint32_t reset_sig_count = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (reset_needed[s]) {
+                reset_sems[reset_sig_count++] = api.job_reset_sem[bfe][s];
+            }
+        }
+        api.SubmitOnQueue(api.graphics_queue, rcb, Ren::Span<const VkSemaphore>{},
+                          Ren::Span<const VkSemaphore>(reset_sems, reset_sig_count), nullptr);
+    }
+
+    // Barriers per node, not per job (a job can contain dependent nodes; one job-wide barrier would
+    // collapse their intermediate layouts). Timestamp policy mirrors the batch path.
+    const bool detailed_ts = ctx_.validation_level() > 0 || detailed_timestamps_;
+    auto record_nodes = [&](const FgJob &job, VkCommandBuffer cb, const int q) {
+        const bool src_none = q != 0;
+        Ren::Bitmask<Ren::eStage> queue_stages(Ren::eStage::Transfer);
+        if (q == 1) {
+            // Compute queues execute RT commands too (SWRT, AS builds); clipping RT stages out
+            // empties the mask and leaves AS access bits on BOTTOM_OF_PIPE (VUID-dstAccessMask).
+            queue_stages |= Ren::Bitmask<Ren::eStage>(Ren::eStage::ComputeShader) | Ren::eStage::RayTracingShader |
+                            Ren::eStage::AccStructureBuild;
+        }
+        for (FgNode *cur_node : job.nodes) {
+            {
+                Ren::SmallVector<Ren::TransitionInfo, 16> res_transitions;
+                Ren::Bitmask<Ren::eStage> src_stages, dst_stages;
+                Ren::SmallVector<const void *, 16> seen;
+                for (const FgResource &res : cur_node->input_) {
+                    HandleResourceTransition(res, res_transitions, src_stages, dst_stages, seen, src_none);
+                }
+                for (const FgResource &res : cur_node->output_) {
+                    HandleResourceTransition(res, res_transitions, src_stages, dst_stages, seen, src_none);
+                }
+                if (src_none) {
+                    src_stages &= queue_stages;
+                    dst_stages &= queue_stages;
+                }
+                Ren::TransitionResourceStates(api, ctx_.storages(), cb, src_stages, dst_stages, res_transitions);
+            }
+            Ren::DebugMarker _(api, cb, cur_node->name());
+
+            node_timing_t &node_interval = node_timings_[bfe].emplace_back();
+            node_interval.name = cur_node->name();
+            node_interval.node = cur_node;
+            if (detailed_ts) {
+                node_interval.query_beg = ctx_.WriteTimestamp(true);
+            }
+
+            cur_node->Execute(*this);
+
+            if (detailed_ts) {
+                node_interval.query_end = ctx_.WriteTimestamp(false);
+            }
+        }
+    };
+
+    int job_slot[3] = {0, 0, 0};
+    // Recorded into the UI command buffer, which is opened (and thus layout-baselined) only when the
+    // backbuffer job below starts recording.
+    const Ren::CommandBuffer saved_cmd_buf = api.draw_cmd_buf[ctx_.backend_frame()];
+
+    // No external recorder may lazy-open draw_cmd_buf while a ring buffer is current
+    api.job_recording = true;
+
+    for (const int j : job_order_) {
+        const FgJob &job = jobs_[j];
+        const int q = int(job.queue);
+
+        if (j == bb_job) {
+            continue; // Recorded (and thus tracked) last: it is submitted last, with the UI.
+        }
+
+        VkQueue queue = q == 0 ? api.graphics_queue : q == 1 ? api.compute_queue : api.transfer_queue;
+        const bool first_of_queue = job_slot[q] == 0;
+        VkCommandBuffer cb = api.job_cmd_buf[q][bfe][job_slot[q]++];
+
+        const VkResult reset_res = api.vkResetCommandBuffer(cb, 0);
+        assert(reset_res == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        const VkResult begin_res = api.vkBeginCommandBuffer(cb, &begin_info);
+        assert(begin_res == VK_SUCCESS);
+
+        api.curr_cmd_buf = cb;
+        record_nodes(job, cb, q);
+        api.curr_cmd_buf = {};
+
+        const VkResult end_res = api.vkEndCommandBuffer(cb);
+        assert(end_res == VK_SUCCESS);
+
+        // Waits/signals: this job's cross-queue edges only (the acquire wait lives in the UI
+        // submit). Each edge is signaled once and waited once per frame.
+        VkSemaphore wait_sems[Ren::ApiContext::MaxJobEdges + 1];
+        VkSemaphore signal_sems[Ren::ApiContext::MaxJobEdges];
+        uint32_t wait_count = 0, signal_count = 0;
+        for (const int e : job.waits) {
+            wait_sems[wait_count++] = api.job_semaphores[e][bfe];
+        }
+        if (q != 0 && first_of_queue) {
+            wait_sems[wait_count++] = api.job_reset_sem[bfe][q - 1];
+        }
+        for (const int e : job.signals) {
+            signal_sems[signal_count++] = api.job_semaphores[e][bfe];
+        }
+
+        VkFence fence = {};
+        if (j == last_compute_job) {
+            fence = api.compute_fence[bfe];
+            api.compute_fence_pending[bfe] = true;
+        } else if (j == last_transfer_job) {
+            fence = api.transfer_fence[bfe];
+            api.transfer_fence_pending[bfe] = true;
+        }
+
+        api.SubmitOnQueue(queue, cb, Ren::Span<const VkSemaphore>(wait_sems, wait_count),
+                          Ren::Span<const VkSemaphore>(signal_sems, signal_count), fence);
+    }
+
+    // The backbuffer job is submitted last (with the UI, in draw_cmd_buf), so its transitions are
+    // tracked last too: the layout tracker must advance in submission order, not topological order.
+    if (bb_job != -1) {
+        const FgJob &job = jobs_[bb_job];
+        api.job_ui_wait_count = 0;
+        api.job_ui_signal_count = 0;
+        for (const int e : job.waits) {
+            api.job_ui_wait_sems[api.job_ui_wait_count++] = api.job_semaphores[e][bfe];
+        }
+        for (const int e : job.signals) {
+            api.job_ui_signal_sems[api.job_ui_signal_count++] = api.job_semaphores[e][bfe];
+        }
+        if (api.ui_cb_begin_fn) {
+            api.ui_cb_begin_fn(api.ui_cb_begin_user); // begin draw_cmd_buf: layout baseline = submission order
+        }
+        api.curr_cmd_buf = saved_cmd_buf;
+        record_nodes(job, saved_cmd_buf, int(job.queue));
+    }
+
+    api.job_recording = false;
+    api.curr_cmd_buf = api.draw_cb_open ? saved_cmd_buf : Ren::CommandBuffer{};
+
+    // Final entry mirrors the batch path's "GRAPH TOTAL" (the UI table skips the last entry); in
+    // job mode it brackets the UI submit's cb, the only buffer spanning the frame's tail.
+    node_timing_t &total_interval = node_timings_[bfe].emplace_back();
+    total_interval.name = "GRAPH TOTAL";
+    total_interval.query_beg = api.gpu_start_query;
+    total_interval.query_end =
+        (api.draw_cb_open && api.gpu_start_query >= 0) ? ctx_.WriteTimestamp(false) : total_interval.query_beg;
+}
+
 bool Eng::FgBuilder::AllocateNeededResources_MemHeaps() {
     using namespace FgBuilderInternal;
 
@@ -95,6 +385,12 @@ bool Eng::FgBuilder::AllocateNeededResources_MemHeaps() {
         buf_create_info.size = VkDeviceSize(fgbuf_cold.desc.size);
         buf_create_info.usage = GetVkBufferUsageFlags(api, fgbuf_cold.desc.type);
         buf_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (std::find(begin(cross_queue_buffers_), end(cross_queue_buffers_), it->val) != end(cross_queue_buffers_) &&
+            api.concurrent_families.size() > 1) {
+            buf_create_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            buf_create_info.queueFamilyIndexCount = uint32_t(api.concurrent_families.size());
+            buf_create_info.pQueueFamilyIndices = api.concurrent_families.data();
+        }
 
         Ren::BufferMain new_buf = {};
         VkResult res = api.vkCreateBuffer(api.device, &buf_create_info, nullptr, &new_buf.buf);
@@ -185,6 +481,12 @@ bool Eng::FgBuilder::AllocateNeededResources_MemHeaps() {
             img_info.usage = Ren::to_vk_image_usage(p.usage, p.format);
 
             img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (std::find(begin(cross_queue_images_), end(cross_queue_images_), it->val) != end(cross_queue_images_) &&
+                api.concurrent_families.size() > 1) {
+                img_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+                img_info.queueFamilyIndexCount = uint32_t(api.concurrent_families.size());
+                img_info.pQueueFamilyIndices = api.concurrent_families.data();
+            }
             img_info.samples = VkSampleCountFlagBits(p.samples);
             img_info.flags = 0;
 
@@ -229,6 +531,18 @@ bool Eng::FgBuilder::AllocateNeededResources_MemHeaps() {
                 if (iname == dn && image_to_resource[it->val] != -1) {
                     dedicated_res[image_to_resource[it->val]] = true;
                 }
+            }
+        }
+
+        // Cross-queue (async section) resources: dedicated memory, never aliased
+        for (const uint16_t bidx : cross_queue_buffers_) {
+            if (buffer_to_resource[bidx] != -1) {
+                dedicated_res[buffer_to_resource[bidx]] = true;
+            }
+        }
+        for (const uint16_t iidx : cross_queue_images_) {
+            if (image_to_resource[iidx] != -1) {
+                dedicated_res[image_to_resource[iidx]] = true;
             }
         }
     }
@@ -339,18 +653,30 @@ bool Eng::FgBuilder::AllocateNeededResources_MemHeaps() {
         for (const int res_index : resources_by_memory_type[i]) {
             resource_t &res = all_resources[res_index];
             // NV-Linux quirk: heap-resident Exposure Histogram under levelized layouts corrupts
-            // late-frame state; it gets fresh dedicated memory instead.
-            if (dedicated_res[res_index] && res.type == eFgResType::Image) {
+            // late-frame state; it gets fresh dedicated memory instead. Cross-queue resources
+            // (async sections) are dedicated for the same reason: no heap aliasing.
+            if (dedicated_res[res_index]) {
                 VkMemoryAllocateInfo fresh_info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
                 fresh_info.allocationSize = res.mem_size;
                 fresh_info.memoryTypeIndex = uint32_t(i);
+                // Match the shared-heap path: device-address-capable memory for SHADER_DEVICE_ADDRESS
+                // buffers (cross-queue / dedicated resources otherwise miss the flag).
+                VkMemoryAllocateFlagsInfoKHR fresh_flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO_KHR};
+                fresh_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
+                if (api.raytracing_supported) {
+                    fresh_info.pNext = &fresh_flags;
+                }
                 VkDeviceMemory fresh_mem = VK_NULL_HANDLE;
                 const VkResult fres = api.vkAllocateMemory(api.device, &fresh_info, nullptr, &fresh_mem);
                 if (fres != VK_SUCCESS) {
                     ctx_.log()->Error("Failed to allocate dedicated memory!");
                     return false;
                 }
-                result = api.vkBindImageMemory(api.device, std::get<Ren::ImageMain>(res.main).img, fresh_mem, 0);
+                if (res.type == eFgResType::Buffer) {
+                    result = api.vkBindBufferMemory(api.device, std::get<Ren::BufferMain>(res.main).buf, fresh_mem, 0);
+                } else {
+                    result = api.vkBindImageMemory(api.device, std::get<Ren::ImageMain>(res.main).img, fresh_mem, 0);
+                }
                 if (result != VK_SUCCESS) {
                     ctx_.log()->Error("Failed to bind dedicated memory!");
                     return false;
@@ -391,7 +717,13 @@ bool Eng::FgBuilder::AllocateNeededResources_MemHeaps() {
                 ctx_.CreateBuffer(fgbuf_cold.name, fgbuf_cold.desc.type, std::get<Ren::BufferMain>(resource.main),
                                   std::move(alloc), fgbuf_cold.desc.size, 16);
         } else {
-            fgbuf_main.handle = ctx_.CreateBuffer(fgbuf_cold.name, fgbuf_cold.desc.type, fgbuf_cold.desc.size, 16);
+            const Ren::Bitmask<Ren::eBufFlags> buf_flags =
+                std::find(begin(cross_queue_buffers_), end(cross_queue_buffers_), it->val) !=
+                    end(cross_queue_buffers_)
+                ? Ren::Bitmask<Ren::eBufFlags>(Ren::eBufFlags::CrossQueue)
+                : Ren::Bitmask<Ren::eBufFlags>();
+            fgbuf_main.handle = ctx_.CreateBuffer(fgbuf_cold.name, fgbuf_cold.desc.type, fgbuf_cold.desc.size, 16,
+                                                  nullptr, buf_flags);
         }
 
         const auto &[buf_main, buf_cold] = storages.buffers[fgbuf_main.handle];

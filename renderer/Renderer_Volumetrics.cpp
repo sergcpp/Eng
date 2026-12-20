@@ -647,7 +647,8 @@ void Eng::Renderer::AddVolumetricPasses(const CommonBuffers &common_buffers, con
     const bool AllCascades = (p_list_->render_settings.vol_quality == Eng::eVolQuality::Ultra);
 
     FgImgRWHandle fr_emission, fr_scatter;
-    { // Voxelize
+    { // Voxelize - graphics queue: on the async lane the chain would only interleave with
+      // RT-trace/shading work (same engines, no gain, ordering-edge cost).
         auto &voxelize = fg_builder_.AddNode("VOL VOXELIZE");
 
         auto *data = fg_builder_.AllocTempData<ExVolVoxelize::Args>();

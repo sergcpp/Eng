@@ -75,6 +75,9 @@ class Renderer {
 
     const backend_info_t &backend_info() const { return backend_info_; }
 
+    // r_prof/debug UI surface: did the last frame execute via the per-queue job path?
+    bool fg_job_mode() const { return fg_builder_.overlap_active(); }
+
     void InitBackendInfo();
 
     void InitPipelinesForProgram(Ren::ProgramHandle prog, Ren::Bitmask<Ren::eMatFlags> mat_flags,

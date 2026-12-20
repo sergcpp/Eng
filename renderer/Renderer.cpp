@@ -5,6 +5,9 @@
 #include <Ren/Context.h>
 #include <Ren/ResizableBuffer.h>
 #include <Ren/utils/Utils.h>
+#if defined(REN_VK_BACKEND)
+#include <Ren/Vk/VKCtx.h>
+#endif
 #include <Sys/MonoAlloc.h>
 #include <Sys/ScopeExit.h>
 #include <Sys/ThreadPool.h>
@@ -542,6 +545,9 @@ void Eng::Renderer::ExecuteDrawList(const DrawList &list, const PersistentGpuDat
 
     __itt_task_begin(__g_itt_domain, __itt_null, __itt_null, itt_exec_dr_str);
 
+    fg_builder_.SetDetailedTimestamps(settings.debug_frame != eDebugFrame::Off);
+    fg_builder_.SetAsyncQueues(settings.async_queues);
+
     const uint32_t cur_scr_w = ctx_.w(), cur_scr_h = ctx_.h();
     Ren::ILog *log = ctx_.log();
 
@@ -645,8 +651,12 @@ void Eng::Renderer::ExecuteDrawList(const DrawList &list, const PersistentGpuDat
     const bool cur_dof_enabled = list.render_settings.enable_dof;
 
     const uint64_t cpu_draw_start_us = Sys::GetTimeUs();
-    // Write timestamp at the beginning of execution
+#if defined(REN_GL_BACKEND)
     backend_gpu_start_ = ctx_.WriteTimestamp(true);
+#else
+    // VK: the GPU-start timestamp is recorded by Viewer::OpenDrawCmdBuf (where the cb begins);
+    // recording it here would target an unopened draw cb on the deferred-begin paths.
+#endif
 
     bool rendertarget_changed = false;
 
@@ -927,7 +937,9 @@ void Eng::Renderer::ExecuteDrawList(const DrawList &list, const PersistentGpuDat
                                                              rt_geo_instances_res[int(eTLASIndex::Main)],
                                                              rt_obj_instances_res[int(eTLASIndex::Main)]);
 
-            auto &build_acc_structs = fg_builder_.AddNode("BUILD ACC STRUCTS");
+            // Compute-queue declaration: the TLAS build hides under the depth prepass + shadow
+            // raster; PartitionAsyncNodes demotes when r_async_queues < 2.
+            auto &build_acc_structs = fg_builder_.AddNode("BUILD ACC STRUCTS", eFgQueueType::Compute);
 
             const FgBufROHandle rt_obj_instances_main_res =
                 build_acc_structs.AddASBuildReadonlyInput(rt_obj_instances_res[int(eTLASIndex::Main)]);
@@ -962,7 +974,7 @@ void Eng::Renderer::ExecuteDrawList(const DrawList &list, const PersistentGpuDat
             update_rt_bufs.make_executor<ExUpdateAccBuffers>(
                 p_list_, int(eTLASIndex::Main), rt_geo_instances_res[int(eTLASIndex::Main)], FgBufRWHandle{});
 
-            auto &build_acc_structs = fg_builder_.AddNode("BUILD ACC STRUCTS");
+            auto &build_acc_structs = fg_builder_.AddNode("BUILD ACC STRUCTS", eFgQueueType::Compute);
 
             { // obj instances buffer
                 FgBufDesc desc;
@@ -1298,7 +1310,8 @@ void Eng::Renderer::ExecuteDrawList(const DrawList &list, const PersistentGpuDat
             // TODO: get rid of this (or use on low spec only)
             depth_down_2x = AddDownsampleDepthPass(common_buffers, frame_textures.depth);
 
-            auto &depth_h = fg_builder_.AddNode("DEPTH HIERARCHY");
+            // The Compute declaration is unconditional: r_async_queues demotes it in PartitionAsyncNodes.
+            auto &depth_h = fg_builder_.AddNode("DEPTH HIERARCHY", eFgQueueType::Compute);
             const FgImgROHandle depth = depth_h.AddTextureInput(frame_textures.depth, Ren::eStage::ComputeShader);
             const FgBufRWHandle atomic_cnt =
                 depth_h.AddStorageOutput(common_buffers.atomic_cnt, Ren::eStage::ComputeShader);
@@ -1810,6 +1823,9 @@ void Eng::Renderer::ExecuteDrawList(const DrawList &list, const PersistentGpuDat
 
     // Write timestamp at the end of execution
     backend_gpu_end_ = ctx_.WriteTimestamp(false);
+#if !defined(REN_GL_BACKEND)
+    backend_gpu_start_ = ctx_.api().gpu_start_query;
+#endif
 
     __itt_task_end(__g_itt_domain);
 }
@@ -1917,7 +1933,7 @@ void Eng::Renderer::InitBackendInfo() {
         info.duration_us = ctx_.GetTimestampIntervalDurationUs(t.query_beg, t.query_end);
 
         if (settings.debug_frame == eDebugFrame::Full) {
-            const FgNode *node = fg_builder_.GetReorderedNode(i);
+            const FgNode *node = t.node;
             for (const FgResource &res : node->input()) {
                 info.input.push_back(fg_builder_.GetResourceDebugInfo(res));
             }
@@ -1982,6 +1998,10 @@ void Eng::Renderer::InitBackendInfo() {
                 info.size = alloc.block;
             } else {
                 info.heap = 0;
+                // The alias primary can be skipped by the loop above (no handle/external) -> -1 index
+                if (indices[fgbuf_cold.alias_of] < 0) {
+                    continue;
+                }
                 info.offset = backend_info_.resources_info[indices[fgbuf_cold.alias_of]].offset;
                 info.size = buf_cold.size;
             }
@@ -2039,6 +2059,10 @@ void Eng::Renderer::InitBackendInfo() {
                 info.size = alloc.block;
             } else {
                 info.heap = 1;
+                // The alias primary can be skipped by the loop above (no handle/external) -> -1 index
+                if (indices[fgimg_cold.alias_of] < 0) {
+                    continue;
+                }
                 info.offset = backend_info_.resources_info[indices[fgimg_cold.alias_of]].offset;
                 info.size = GetDataLenBytes(img_cold.params);
                 heap_size += info.size;

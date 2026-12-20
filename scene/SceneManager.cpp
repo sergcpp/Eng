@@ -2198,7 +2198,15 @@ bool Eng::SceneManager::Serve(const int texture_budget) {
 
     __itt_task_begin(__g_itt_domain, __itt_null, __itt_null, itt_serve_str);
 
+#if defined(REN_VK_BACKEND)
+    // One-shot barrier after atlas writes. Evaluating current_cmd_buf() unconditionally here would
+    // open the draw command buffer every frame and force batch execution (killing overlap).
+    if (scene_data_.decals_atlas.resource_state != Ren::eResState::ShaderResource) {
+        scene_data_.decals_atlas.Finalize(ren_ctx_.current_cmd_buf());
+    }
+#else
     scene_data_.decals_atlas.Finalize(ren_ctx_.current_cmd_buf());
+#endif
 
     EstimateTextureMemory(texture_budget);
     bool finished = true;

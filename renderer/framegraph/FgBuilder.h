@@ -152,6 +152,10 @@ class FgContext {
 
     mutable Ren::RastState rast_state_;
 
+    // Set while the VK overlap path executes (recording order != GPU order); the generation checks in
+    // Access* only hold for in-order execution (GL, async-off batch), so job mode resolves by index.
+    bool job_execute_ = false;
+
     Ren::SparseDualStorage<FgAllocBufMain, FgAllocBufCold> buffers_;
     Ren::HashMap32<Ren::String, uint16_t> name_to_buffer_;
     Ren::SparseDualStorage<FgAllocImgMain, FgAllocImgCold> images_;
@@ -199,7 +203,7 @@ class FgBuilder : public FgContext {
     void ComputeNodeLevels(std::vector<int> &levels) const;
     void HandleResourceTransition(const FgResource &res, Ren::SmallVectorImpl<Ren::TransitionInfo> &res_transitions,
                                   Ren::Bitmask<Ren::eStage> &src_stages, Ren::Bitmask<Ren::eStage> &dst_stages,
-                                  Ren::SmallVectorImpl<const void*> &seen);
+                                  Ren::SmallVectorImpl<const void*> &seen, bool src_access_none = false);
 
     FgBufRWHandle FindBuffer(const Ren::String &name) {
         const uint16_t *index = name_to_buffer_.Find(name);
@@ -270,8 +274,10 @@ class FgBuilder : public FgContext {
 
     bool ready() const { return !reordered_nodes_.empty(); }
 
+    // True when the last Execute ran the per-queue job path (false = batch fallback/off).
+    bool overlap_active() const { return overlap_path_active_; }
+
     FgNode &AddNode(std::string_view name, eFgQueueType queue = eFgQueueType::Graphics);
-    FgNode *GetReorderedNode(const int i) { return reordered_nodes_[i]; }
 
     std::string GetResourceDebugInfo(const FgResource &res) const;
     void GetResourceFrameLifetime(const FgAllocBufCold &b, uint16_t out_lifetime[2][2]) const;
@@ -321,11 +327,57 @@ class FgBuilder : public FgContext {
     void Compile(Ren::Span<const std::variant<FgBufRWHandle, FgImgRWHandle>> backbuffer_sources = {});
     void Execute();
 
+#if defined(REN_VK_BACKEND)
+    // Begin the UI command buffer (with its leading commands) where its recording actually starts:
+    // a command buffer's image-layout baseline is captured at its vkBeginCommandBuffer.
+    void OpenUiCmdBuf();
+#endif
+
+    // Record per-node GPU timestamps without the validation layer (headless profiling)
+    void SetDetailedTimestamps(const bool v) { detailed_timestamps_ = v; }
+
+    // Async sections (r_async_queues): 0 = off, 1 = transfer, 2 = transfer + compute
+    void SetAsyncQueues(const int v) { async_queues_ = v; }
+
     struct node_timing_t {
         std::string_view name;
         int query_beg = -1, query_end = -1;
+        FgNode *node = nullptr; ///< owning node (job order != reordered order)
     };
 
     Ren::SmallVector<node_timing_t, 256> node_timings_[Ren::MaxFramesInFlight];
+
+    bool detailed_timestamps_ = false;
+
+    // Async nodes keep their declared queues; ScheduleJobs splits the graph into per-queue jobs
+    // and PartitionAsyncNodes marks the resources they share across queues (dedicated allocation)
+    void PartitionAsyncNodes();
+
+    // Intra-frame overlap scheduler: split each queue's passes into jobs (submit units) at cross-queue
+    // dependency edges; jobs on different queues with no edge between them overlap.
+    struct FgJob {
+        eFgQueueType queue = eFgQueueType::Graphics;
+        Ren::SmallVector<FgNode *, 16> nodes;   ///< execution order within the job
+        Ren::SmallVector<int, 4> waits;         ///< job_edges_ indices this job waits on
+        Ren::SmallVector<int, 4> signals;       ///< job_edges_ indices this job signals
+    };
+    struct FgJobEdge {
+        int producer_job = -1; ///< signals
+        int consumer_job = -1; ///< waits
+    };
+    std::vector<FgJob> jobs_;
+    std::vector<FgJobEdge> job_edges_;
+    std::vector<int> job_order_; ///< topological job indices (producers before consumers)
+    void ScheduleJobs();
+    void ReorderForOverlap();
+    bool TryExecuteJobs(); ///< sets Viewer-coordination flags; true if the overlap path ran
+    void ExecuteJobs();
+
+    std::vector<FgNode *> async_nodes_;
+    std::vector<uint16_t> cross_queue_buffers_, cross_queue_images_;
+    int async_queues_ = 0;
+    bool async_fresh_graph_ = false;
+    bool overlap_path_active_ = false;  ///< last frame ran the job path; logs path transitions only
+    bool overlap_bail_logged_ = false;  ///< the never-active draw-cb-open bail was already reported
 };
 } // namespace Eng
