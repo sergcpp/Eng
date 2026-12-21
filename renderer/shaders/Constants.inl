@@ -189,13 +189,14 @@ const float SKY_CLOUDS_HORIZON_CUTOFF = 0.005f;
 const float SKY_CLOUDS_OFFSET_SCALE = 0.00007f;
 // sigma_t per density unit; density reads as LWC g/m3, sigma = 0.75*LWC/r_eff_um. Mirrors Ray SKY_CLOUD_EXTINCTION
 const float SKY_CLOUD_EXTINCTION = 0.1f;
-// Wrenninge MS fit calibrated against Ray PT; mirrors Ray Constants.inl (dl = true optical depth)
-const float SKY_CLOUD_EXP_SCALE_R = 0.8f;
-const float SKY_CLOUD_EXP_SCALE_G = 0.2f;
-const float SKY_CLOUD_EXP_SCALE_B = 0.02f;
-const float SKY_CLOUD_GAIN_R = 2.1f;
-const float SKY_CLOUD_GAIN_G = 0.84f;
-const float SKY_CLOUD_GAIN_B = 0.42f;
+// Wrenninge MS octaves 1-3 (octave k ~ scattering order k), calibrated against Ray PT; dl = true optical
+// depth. Names and values mirrored by Ray Constants.inl
+const float SKY_CLOUD_EXP_SCALE_OCT1 = 0.8f;
+const float SKY_CLOUD_EXP_SCALE_OCT2 = 0.2f;
+const float SKY_CLOUD_EXP_SCALE_OCT3 = 0.02f;
+const float SKY_CLOUD_GAIN_OCT1 = 2.1f;
+const float SKY_CLOUD_GAIN_OCT2 = 0.84f;
+const float SKY_CLOUD_GAIN_OCT3 = 0.42f;
 // Gain of the air multiscatter LUT term inside the cloud march (Ray parity knob)
 const float SKY_CLOUD_AMBIENT_GAIN = 1.0f;
 // Mie asymmetry g: single source for the realtime analytic phase, the CPU mirror (Atmosphere.cpp)

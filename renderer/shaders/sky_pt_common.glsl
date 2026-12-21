@@ -295,6 +295,12 @@ float PT_TrackedSunTransmittance(const vec3 position, const vec3 sun_dir, const 
     return transmittance;
 }
 
+// Cloud albedo tints the scattering coefficient only - extinction/tracking stays white. Exact
+// per-bounce counterpart of the realtime albedo^k octave weighting in GetLightEnergy.
+float PT_CloudScatter(const float cloud_sigma, const vec3 mask) {
+    return cloud_sigma * dot(SKY_CLOUD_ALBEDO, mask);
+}
+
 // PhaseMie's internal k is 1.55g - 0.55g^3; the continuation sampler below needs the same k.
 float PT_MieK() {
     const float g = min(SKY_MIE_G, 0.9381);
@@ -302,14 +308,15 @@ float PT_MieK() {
 }
 
 // Phase of the local scattering mixture (Rayleigh + Mie weighted by their scattering coefficients)
+// cloud_scatter is the albedo-weighted cloud scattering coefficient, never the extinction.
 float PT_EvalPhaseMix(const float scattering_ray, const float scattering_mie, const float costh,
-                      const float cloud_sigma) {
+                      const float cloud_scatter) {
     float total = scattering_ray + scattering_mie;
     float phase = scattering_ray * PhaseRayleigh(costh) + scattering_mie * PhaseMie(costh, SKY_MIE_G);
 #if PT_CLOUDS
-    // Cloud phase is wavelength independent (scalar density), so it enters unmasked.
-    total += cloud_sigma;
-    phase += cloud_sigma * CloudPhaseFunction(costh);
+    // Cloud phase shape is wavelength independent; only its scattering weight carries the albedo.
+    total += cloud_scatter;
+    phase += cloud_scatter * CloudPhaseFunction(costh);
 #endif
     if (total <= 0.0) {
         return 1.0 / (4.0 * M_PI);
@@ -317,8 +324,8 @@ float PT_EvalPhaseMix(const float scattering_ray, const float scattering_mie, co
     return phase / total;
 }
 
-float PT_EvalPhase(const atmosphere_medium_t medium, const vec3 mask, const float costh, const float cloud_sigma) {
-    return PT_EvalPhaseMix(dot(medium.scattering_ray, mask), dot(medium.scattering_mie, mask), costh, cloud_sigma);
+float PT_EvalPhase(const atmosphere_medium_t medium, const vec3 mask, const float costh, const float cloud_scatter) {
+    return PT_EvalPhaseMix(dot(medium.scattering_ray, mask), dot(medium.scattering_mie, mask), costh, cloud_scatter);
 }
 
 // Wavelength mask: one channel per path, output weighted by 3 (spectral tracking trick)
@@ -367,10 +374,10 @@ float PT_SampleHenyeyGreenstein(const float g, const float xi) {
 }
 
 vec3 PT_SamplePhaseDirectionMix(const float scattering_ray, const float scattering_mie, const vec3 in_dir,
-                                const float cloud_sigma, inout pt_rng_t rng) {
+                                const float cloud_scatter, inout pt_rng_t rng) {
     float total = scattering_ray + scattering_mie;
 #if PT_CLOUDS
-    total += cloud_sigma;
+    total += cloud_scatter;
 #endif
     if (total <= 0.0) {
         return PT_SampleUniformSphere(rng);
@@ -406,9 +413,9 @@ vec3 PT_SamplePhaseDirectionMix(const float scattering_ray, const float scatteri
 }
 
 vec3 PT_SamplePhaseDirection(const atmosphere_medium_t medium, const vec3 mask, const vec3 in_dir,
-                             const float cloud_sigma, inout pt_rng_t rng) {
+                             const float cloud_scatter, inout pt_rng_t rng) {
     return PT_SamplePhaseDirectionMix(dot(medium.scattering_ray, mask), dot(medium.scattering_mie, mask), in_dir,
-                                      cloud_sigma, rng);
+                                      cloud_scatter, rng);
 }
 
 vec3 PT_SunDisk(const vec3 ray_dir) {
@@ -459,13 +466,13 @@ float PT_MoonDirectFlux(const vec3 point, const vec3 mask, const float majorant,
 }
 
 vec3 PT_MoonNEE(const vec3 point, const vec3 in_dir, const atmosphere_medium_t medium, const vec3 mask,
-                const float cloud_sigma, const float majorant, inout pt_rng_t rng) {
+                const float cloud_scatter, const float majorant, inout pt_rng_t rng) {
     vec3 light_dir;
     const float flux = PT_MoonDirectFlux(point, mask, majorant, rng, light_dir, true);
     if (flux <= 0.0) {
         return vec3(0.0);
     }
-    const float phase = PT_EvalPhase(medium, mask, dot(in_dir, light_dir), cloud_sigma);
+    const float phase = PT_EvalPhase(medium, mask, dot(in_dir, light_dir), cloud_scatter);
     return mask * (phase * flux);
 }
 
@@ -556,7 +563,8 @@ vec3 PT_Integrate(const vec3 ray_start_in, const vec3 ray_dir, const float major
         const vec3 hit = position + t * dir;
         const atmosphere_medium_t medium = hit_medium;
         const float cloud_sigma = hit_cloud_sigma;
-        const float sigma_s = dot(medium.scattering, mask) + cloud_sigma;
+        const float cloud_scatter = PT_CloudScatter(cloud_sigma, mask);
+        const float sigma_s = dot(medium.scattering, mask) + cloud_scatter;
         const float sigma_t = dot(medium.extinction, mask) + cloud_sigma;
         const float scatter_test = PT_Rand(rng) * sigma_t;
         if (sigma_s <= 0.0 || scatter_test >= sigma_s) {
@@ -567,14 +575,14 @@ vec3 PT_Integrate(const vec3 ray_start_in, const vec3 ray_dir, const float major
 
 #if IS_DAY_TIME
         { // Sun NEE (directional, pdf 1, no MIS)
-            const float phase = PT_EvalPhaseMix(scat_ray, scat_mie, dot(dir, g_shrd_data.sun_dir.xyz), cloud_sigma);
+            const float phase = PT_EvalPhaseMix(scat_ray, scat_mie, dot(dir, g_shrd_data.sun_dir.xyz), cloud_scatter);
             const float transmittance = PT_TrackedSunTransmittance(hit, g_shrd_data.sun_dir.xyz, mask, majorant, rng, true);
             radiance += mask * (mask_weight * weight * transmittance * phase *
                                 dot(g_shrd_data.sun_col_point.xyz, mask));
         }
 #else
         if (g_shrd_data.atmosphere.moon_radius > 0.0) {
-            radiance += mask_weight * weight * PT_MoonNEE(hit, dir, medium, mask, cloud_sigma, majorant, rng);
+            radiance += mask_weight * weight * PT_MoonNEE(hit, dir, medium, mask, cloud_scatter, majorant, rng);
         }
 #endif
 
@@ -593,7 +601,7 @@ vec3 PT_Integrate(const vec3 ray_start_in, const vec3 ray_dir, const float major
                 weight /= p;
             }
             position = hit;
-            dir = PT_SamplePhaseDirectionMix(scat_ray, scat_mie, dir, cloud_sigma, rng);
+            dir = PT_SamplePhaseDirectionMix(scat_ray, scat_mie, dir, cloud_scatter, rng);
         }
     }
 

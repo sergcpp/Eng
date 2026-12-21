@@ -21,6 +21,8 @@
     #define IS_DAY_TIME 1
 #endif
 
+const vec3 SKY_CLOUD_ALBEDO = vec3(1.0, 1.0, 1.0);
+
 #include "moments_common.glsl"
 
 layout (binding = BIND_UB_SHARED_DATA_BUF, std140) uniform SharedDataBlock {
@@ -133,13 +135,14 @@ vec3 PhaseWrenninge(float mu) {
 }
 
 // dl is the density sampled along the light ray for the given sample position.
-// dC is the low lod sample of density at the given sample position.
-float GetLightEnergy(const float dl, const float dC, const vec3 phase_probability) {
-    // Wrenninge multi scatter approximation
-    const vec3 exp_scale = vec3(SKY_CLOUD_EXP_SCALE_R, SKY_CLOUD_EXP_SCALE_G, SKY_CLOUD_EXP_SCALE_B);
-    const vec3 total_scale = vec3(SKY_CLOUD_GAIN_R, SKY_CLOUD_GAIN_G, SKY_CLOUD_GAIN_B);
-    const vec3 intensity_curve = exp(-dl * exp_scale);
-    return dot(total_scale * phase_probability, intensity_curve);
+// dC is the low lod sample of density at the given sample position. Returns the albedo-tinted color.
+vec3 GetLightEnergy(const float dl, const float dC, const vec3 phase_probability) {
+    // Wrenninge MS octave k ~ scattering order k, so it carries albedo^k (PT saturates the same way)
+    const vec3 exp_scale = vec3(SKY_CLOUD_EXP_SCALE_OCT1, SKY_CLOUD_EXP_SCALE_OCT2, SKY_CLOUD_EXP_SCALE_OCT3);
+    const vec3 total_scale = vec3(SKY_CLOUD_GAIN_OCT1, SKY_CLOUD_GAIN_OCT2, SKY_CLOUD_GAIN_OCT3);
+    const vec3 octave_energy = total_scale * phase_probability * exp(-dl * exp_scale);
+    const vec3 a2 = SKY_CLOUD_ALBEDO * SKY_CLOUD_ALBEDO;
+    return octave_energy.x * SKY_CLOUD_ALBEDO + octave_energy.y * a2 + octave_energy.z * (a2 * SKY_CLOUD_ALBEDO);
 }
 
 // Atmosphere
@@ -647,7 +650,7 @@ vec3 IntegrateScattering(uvec3 ucoord, vec3 ray_start, const vec3 ray_dir, float
                         const float cloud_shadow = TraceCloudShadow(weather_tex, curl_tex, noise3d_tex, moments_b0, moments_b1234, rand_offset_shadow, local_position, g_shrd_data.sun_dir.xyz);
                         clouds += total_transmittance *
                                 (planet_shadow * GetLightEnergy(cloud_shadow, local_density, phase_w) +
-                                SKY_CLOUD_AMBIENT_GAIN * ambient_visibility * multiscattered_lum) *
+                                SKY_CLOUD_AMBIENT_GAIN * ambient_visibility * multiscattered_lum * SKY_CLOUD_ALBEDO) *
                                 (1.0 - local_transmittance) * light_transmittance * g_shrd_data.sun_col_point.xyz;
                     }
 #else
@@ -656,7 +659,7 @@ vec3 IntegrateScattering(uvec3 ucoord, vec3 ray_start, const vec3 ray_dir, float
                         const float cloud_shadow = TraceCloudShadow(weather_tex, curl_tex, noise3d_tex, moments_b0, moments_b1234, rand_offset_shadow, local_position, moon_dir);
                         clouds += moon_irradiance * total_transmittance *
                                 (GetLightEnergy(cloud_shadow, local_density, moon_phase_w) +
-                                SKY_CLOUD_AMBIENT_GAIN * ambient_visibility * moon_multiscattered_lum) *
+                                SKY_CLOUD_AMBIENT_GAIN * ambient_visibility * moon_multiscattered_lum * SKY_CLOUD_ALBEDO) *
                                 (1.0 - local_transmittance) * moon_transmittance;
                     }
 #endif
