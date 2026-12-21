@@ -1373,9 +1373,17 @@ void glslx::WriterHLSL::Write(const TrUnit *tu, std::ostream &out_stream) {
     }
 }
 
-void glslx::Write_HLSL(const TrUnit *tu, std::ostream &out_stream, writer_config_t config) {
+bool glslx::Write_HLSL(const TrUnit *tu, std::ostream &out_stream, writer_config_t config, std::string *error) {
     std::unique_ptr<TrUnit> owned = Clone().CloneAST(tu);
-    LowerHLSL().Apply(owned.get());
+    LowerHLSL lower;
+    lower.Apply(owned.get());
+    if (!lower.error().empty()) {
+        if (error) {
+            *error = lower.error();
+        }
+        return false;
+    }
     WriterHLSL(std::move(config)).Write(owned.get(), out_stream);
+    return true;
 }
 

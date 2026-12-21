@@ -19,6 +19,15 @@ static std::string Write_HLSL_Text(const char *source, const char *name) {
     return ss.str();
 }
 
+static bool Write_HLSL_Diagnostic(const char *source, const char *name, std::string &error) {
+    auto parser = std::make_unique<glslx::Parser>(source, name);
+    std::unique_ptr<glslx::TrUnit> tr_unit = parser->Parse(glslx::eTrUnitType::Compute);
+    require_fatal(tr_unit != nullptr);
+
+    std::stringstream ss;
+    return glslx::Write_HLSL(tr_unit.get(), ss, {}, &error);
+}
+
 void test_hlsl_writer() {
     using namespace glslx;
 
@@ -3400,6 +3409,209 @@ void test_hlsl_writer() {
                                        "}\n";
 
         require(Write_HLSL_Text(source, "gl_special_builtins.glsl") == expected);
+    }
+    { // subgroupBallot -> WaveActiveBallot (issue #229)
+        static const char source[] = "layout(std430, binding = 0) buffer Out {\n"
+                                     "    uint g_out[];\n"
+                                     "};\n"
+                                     "layout(local_size_x = 128) in;\n"
+                                     "void main() {\n"
+                                     "    uvec4 m = subgroupBallot((gl_LocalInvocationID.x & 1u) != 0u);\n"
+                                     "    uvec4 lt = m & gl_SubgroupLtMask;\n"
+                                     "    g_out[gl_LocalInvocationID.x] = bitCount(lt.x) + bitCount(lt.y) + bitCount(lt.z) + bitCount(lt.w);\n"
+                                     "}\n";
+        static const char expected[] = "static uint3 gl_WorkGroupID;\n"
+                                       "static uint3 gl_LocalInvocationID;\n"
+                                       "static uint3 gl_GlobalInvocationID;\n"
+                                       "static uint gl_LocalInvocationIndex;\n"
+                                       "static uint gl_SubgroupSize;\n"
+                                       "static uint gl_SubgroupInvocationID;\n"
+                                       "struct GLSLX_Input {\n"
+                                       "    uint3 gl_WorkGroupID : SV_GroupID;\n"
+                                       "    uint3 gl_LocalInvocationID : SV_GroupThreadID;\n"
+                                       "    uint3 gl_GlobalInvocationID : SV_DispatchThreadID;\n"
+                                       "    uint gl_LocalInvocationIndex : SV_GroupIndex;\n"
+                                       "};\n"
+                                       "RWByteAddressBuffer g_out : register(u0, space0);\n"
+                                       "[numthreads(128, 1, 1)]\n"
+                                       "void main(GLSLX_Input glslx_input) {\n"
+                                       "    gl_WorkGroupID = glslx_input.gl_WorkGroupID;\n"
+                                       "    gl_LocalInvocationID = glslx_input.gl_LocalInvocationID;\n"
+                                       "    gl_GlobalInvocationID = glslx_input.gl_GlobalInvocationID;\n"
+                                       "    gl_LocalInvocationIndex = glslx_input.gl_LocalInvocationIndex;\n"
+                                       "    gl_SubgroupSize = WaveGetLaneCount();\n"
+                                       "    gl_SubgroupInvocationID = WaveGetLaneIndex();\n"
+                                       "    uint4 m = WaveActiveBallot((gl_LocalInvocationID.x & 1u) != 0u);\n"
+                                       "    uint4 lt = m & uint4(WaveGetLaneIndex() >> 5u > 0u ? ~0u : WaveGetLaneIndex() >> 5u == 0u ? (1u << (WaveGetLaneIndex() & 31u)) - 1u : 0u, WaveGetLaneIndex() >> 5u > 1u ? ~0u : WaveGetLaneIndex() >> 5u == 1u ? (1u << (WaveGetLaneIndex() & 31u)) - 1u : 0u, WaveGetLaneIndex() >> 5u > 2u ? ~0u : WaveGetLaneIndex() >> 5u == 2u ? (1u << (WaveGetLaneIndex() & 31u)) - 1u : 0u, WaveGetLaneIndex() >> 5u > 3u ? ~0u : WaveGetLaneIndex() >> 5u == 3u ? (1u << (WaveGetLaneIndex() & 31u)) - 1u : 0u);\n"
+                                       "    int __temp0 = countbits(lt.x) + countbits(lt.y) + countbits(lt.z) + countbits(lt.w);\n"
+                                       "    uint __offset0 = gl_LocalInvocationID.x * 4 + 0;\n"
+                                       "    g_out.Store(__offset0 + 0, __temp0);\n"
+                                       "}\n";
+
+        require(Write_HLSL_Text(source, "subgroup_ballot.glsl") == expected);
+    }
+    { // subgroup builtins with a direct Wave intrinsic equivalent are renamed
+        static const char source[] = "layout(std430, binding = 0) buffer Out {\n"
+                                     "    uint g_out[];\n"
+                                     "};\n"
+                                     "layout(local_size_x = 128) in;\n"
+                                     "void main() {\n"
+                                     "    bool ae = subgroupAllEqual(1u);\n"
+                                     "    uint b = subgroupBroadcast(3u, 1u);\n"
+                                     "    uint bf = subgroupBroadcastFirst(3u);\n"
+                                     "    uint sh = subgroupShuffle(3u, 1u);\n"
+                                     "    uint mul = subgroupMul(2u);\n"
+                                     "    uint mn = subgroupMin(2u);\n"
+                                     "    uint mx = subgroupMax(2u);\n"
+                                     "    uint ba = subgroupAnd(3u);\n"
+                                     "    uint bo = subgroupOr(3u);\n"
+                                     "    uint bx = subgroupXor(3u);\n"
+                                     "    uint em = subgroupExclusiveMul(2u);\n"
+                                     "    uint acc = uint(ae) + b + bf + sh + mul + mn + mx + ba + bo + bx + em;\n"
+                                     "    g_out[gl_LocalInvocationID.x] = acc;\n"
+                                     "}\n";
+        static const char expected[] = "static uint3 gl_WorkGroupID;\n"
+                                       "static uint3 gl_LocalInvocationID;\n"
+                                       "static uint3 gl_GlobalInvocationID;\n"
+                                       "static uint gl_LocalInvocationIndex;\n"
+                                       "static uint gl_SubgroupSize;\n"
+                                       "static uint gl_SubgroupInvocationID;\n"
+                                       "struct GLSLX_Input {\n"
+                                       "    uint3 gl_WorkGroupID : SV_GroupID;\n"
+                                       "    uint3 gl_LocalInvocationID : SV_GroupThreadID;\n"
+                                       "    uint3 gl_GlobalInvocationID : SV_DispatchThreadID;\n"
+                                       "    uint gl_LocalInvocationIndex : SV_GroupIndex;\n"
+                                       "};\n"
+                                       "RWByteAddressBuffer g_out : register(u0, space0);\n"
+                                       "[numthreads(128, 1, 1)]\n"
+                                       "void main(GLSLX_Input glslx_input) {\n"
+                                       "    gl_WorkGroupID = glslx_input.gl_WorkGroupID;\n"
+                                       "    gl_LocalInvocationID = glslx_input.gl_LocalInvocationID;\n"
+                                       "    gl_GlobalInvocationID = glslx_input.gl_GlobalInvocationID;\n"
+                                       "    gl_LocalInvocationIndex = glslx_input.gl_LocalInvocationIndex;\n"
+                                       "    gl_SubgroupSize = WaveGetLaneCount();\n"
+                                       "    gl_SubgroupInvocationID = WaveGetLaneIndex();\n"
+                                       "    bool ae = WaveActiveAllEqual(1u);\n"
+                                       "    uint b = WaveReadLaneAt(3u, 1u);\n"
+                                       "    uint bf = WaveReadLaneFirst(3u);\n"
+                                       "    uint sh = WaveReadLaneAt(3u, 1u);\n"
+                                       "    uint mul = WaveActiveProduct(2u);\n"
+                                       "    uint mn = WaveActiveMin(2u);\n"
+                                       "    uint mx = WaveActiveMax(2u);\n"
+                                       "    uint ba = WaveActiveBitAnd(3u);\n"
+                                       "    uint bo = WaveActiveBitOr(3u);\n"
+                                       "    uint bx = WaveActiveBitXor(3u);\n"
+                                       "    uint em = WavePrefixProduct(2u);\n"
+                                       "    uint acc = uint(ae) + b + bf + sh + mul + mn + mx + ba + bo + bx + em;\n"
+                                       "    uint __temp0 = acc;\n"
+                                       "    uint __offset0 = gl_LocalInvocationID.x * 4 + 0;\n"
+                                       "    g_out.Store(__offset0 + 0, __temp0);\n"
+                                       "}\n";
+
+        require(Write_HLSL_Text(source, "subgroup_renames.glsl") == expected);
+    }
+    { // shuffle_relative and quad ops lower to WaveReadLaneAt over lane-index arithmetic
+        static const char source[] = "layout(std430, binding = 0) buffer Out {\n"
+                                     "    uint g_out[];\n"
+                                     "};\n"
+                                     "layout(local_size_x = 128) in;\n"
+                                     "void main() {\n"
+                                     "    uint v = gl_LocalInvocationID.x;\n"
+                                     "    uint sx = subgroupShuffleXor(v, 1u);\n"
+                                     "    uint su = subgroupShuffleUp(v, 1u);\n"
+                                     "    uint sd = subgroupShuffleDown(v, 1u);\n"
+                                     "    uint qb = subgroupQuadBroadcast(v, 2u);\n"
+                                     "    uint qh = subgroupQuadSwapHorizontal(v);\n"
+                                     "    uint qv = subgroupQuadSwapVertical(v);\n"
+                                     "    uint qd = subgroupQuadSwapDiagonal(v);\n"
+                                     "    g_out[gl_LocalInvocationID.x] = sx + su + sd + qb + qh + qv + qd;\n"
+                                     "}\n";
+        static const char expected[] = "static uint3 gl_WorkGroupID;\n"
+                                       "static uint3 gl_LocalInvocationID;\n"
+                                       "static uint3 gl_GlobalInvocationID;\n"
+                                       "static uint gl_LocalInvocationIndex;\n"
+                                       "static uint gl_SubgroupSize;\n"
+                                       "static uint gl_SubgroupInvocationID;\n"
+                                       "struct GLSLX_Input {\n"
+                                       "    uint3 gl_WorkGroupID : SV_GroupID;\n"
+                                       "    uint3 gl_LocalInvocationID : SV_GroupThreadID;\n"
+                                       "    uint3 gl_GlobalInvocationID : SV_DispatchThreadID;\n"
+                                       "    uint gl_LocalInvocationIndex : SV_GroupIndex;\n"
+                                       "};\n"
+                                       "RWByteAddressBuffer g_out : register(u0, space0);\n"
+                                       "[numthreads(128, 1, 1)]\n"
+                                       "void main(GLSLX_Input glslx_input) {\n"
+                                       "    gl_WorkGroupID = glslx_input.gl_WorkGroupID;\n"
+                                       "    gl_LocalInvocationID = glslx_input.gl_LocalInvocationID;\n"
+                                       "    gl_GlobalInvocationID = glslx_input.gl_GlobalInvocationID;\n"
+                                       "    gl_LocalInvocationIndex = glslx_input.gl_LocalInvocationIndex;\n"
+                                       "    gl_SubgroupSize = WaveGetLaneCount();\n"
+                                       "    gl_SubgroupInvocationID = WaveGetLaneIndex();\n"
+                                       "    uint v = gl_LocalInvocationID.x;\n"
+                                       "    uint sx = WaveReadLaneAt(v, WaveGetLaneIndex() ^ 1u);\n"
+                                       "    uint su = WaveReadLaneAt(v, WaveGetLaneIndex() - 1u);\n"
+                                       "    uint sd = WaveReadLaneAt(v, WaveGetLaneIndex() + 1u);\n"
+                                       "    uint qb = WaveReadLaneAt(v, (WaveGetLaneIndex() & ~3u) | 2u);\n"
+                                       "    uint qh = WaveReadLaneAt(v, WaveGetLaneIndex() ^ 1u);\n"
+                                       "    uint qv = WaveReadLaneAt(v, WaveGetLaneIndex() ^ 2u);\n"
+                                       "    uint qd = WaveReadLaneAt(v, WaveGetLaneIndex() ^ 3u);\n"
+                                       "    uint __temp0 = sx + su + sd + qb + qh + qv + qd;\n"
+                                       "    uint __offset0 = gl_LocalInvocationID.x * 4 + 0;\n"
+                                       "    g_out.Store(__offset0 + 0, __temp0);\n"
+                                       "}\n";
+
+        require(Write_HLSL_Text(source, "subgroup_shuffle_quad.glsl") == expected);
+    }
+    { // subgroup calls in buffer store position type via the builtin prototypes
+        static const char source[] = "layout(std430, binding = 0) buffer Out {\n"
+                                     "    uint g_out[];\n"
+                                     "};\n"
+                                     "layout(local_size_x = 128) in;\n"
+                                     "void main() {\n"
+                                     "    g_out[gl_LocalInvocationID.x] = subgroupShuffleXor(gl_LocalInvocationID.x, 1u);\n"
+                                     "}\n";
+        static const char expected[] = "static uint3 gl_WorkGroupID;\n"
+                                       "static uint3 gl_LocalInvocationID;\n"
+                                       "static uint3 gl_GlobalInvocationID;\n"
+                                       "static uint gl_LocalInvocationIndex;\n"
+                                       "static uint gl_SubgroupSize;\n"
+                                       "static uint gl_SubgroupInvocationID;\n"
+                                       "struct GLSLX_Input {\n"
+                                       "    uint3 gl_WorkGroupID : SV_GroupID;\n"
+                                       "    uint3 gl_LocalInvocationID : SV_GroupThreadID;\n"
+                                       "    uint3 gl_GlobalInvocationID : SV_DispatchThreadID;\n"
+                                       "    uint gl_LocalInvocationIndex : SV_GroupIndex;\n"
+                                       "};\n"
+                                       "RWByteAddressBuffer g_out : register(u0, space0);\n"
+                                       "[numthreads(128, 1, 1)]\n"
+                                       "void main(GLSLX_Input glslx_input) {\n"
+                                       "    gl_WorkGroupID = glslx_input.gl_WorkGroupID;\n"
+                                       "    gl_LocalInvocationID = glslx_input.gl_LocalInvocationID;\n"
+                                       "    gl_GlobalInvocationID = glslx_input.gl_GlobalInvocationID;\n"
+                                       "    gl_LocalInvocationIndex = glslx_input.gl_LocalInvocationIndex;\n"
+                                       "    gl_SubgroupSize = WaveGetLaneCount();\n"
+                                       "    gl_SubgroupInvocationID = WaveGetLaneIndex();\n"
+                                       "    uint __temp0 = WaveReadLaneAt(gl_LocalInvocationID.x, WaveGetLaneIndex() ^ 1u);\n"
+                                       "    uint __offset0 = gl_LocalInvocationID.x * 4 + 0;\n"
+                                       "    g_out.Store(__offset0 + 0, __temp0);\n"
+                                       "}\n";
+
+        require(Write_HLSL_Text(source, "subgroup_store.glsl") == expected);
+    }
+    { // subgroup builtins without an HLSL mapping fail with a diagnostic instead of
+      // emitting the GLSL call text into the HLSL
+        static const char source[] = "layout(std430, binding = 0) buffer Out {\n"
+                                     "    uint g_out[];\n"
+                                     "};\n"
+                                     "layout(local_size_x = 128) in;\n"
+                                     "void main() {\n"
+                                     "    subgroupBarrier();\n"
+                                     "    uint v = subgroupBallotBitCount(uvec4(1u));\n"
+                                     "    g_out[gl_LocalInvocationID.x] = v;\n"
+                                     "}\n";
+        std::string error;
+        require(!Write_HLSL_Diagnostic(source, "subgroup_unmapped.glsl", error));
+        require(error.find("subgroupBarrier") != std::string::npos);
     }
     { // struct constructors become brace lists (HLSL `(S)(a, b)` is a cast of a comma expression)
         static const char source[] = "struct S_t { vec3 c; float a; };\n"

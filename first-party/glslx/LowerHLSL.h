@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 #include "Span.h"
 #include "parser/AST.h"
 
@@ -46,6 +48,7 @@ class LowerHLSL {
         ast_expression *coord = nullptr;
     };
     global_vector<shared_coord_t> shared_coords_;
+    std::string error_;
 
     buf_access_t Find_BufferAccessExpression(const ast_expression *expression, int offset,
                                              global_vector<access_index_t> &out_indices);
@@ -88,6 +91,7 @@ class LowerHLSL {
     ast_expression *Rewrite_TextureImageCall(ast_function_call *call);
     ast_expression *Rewrite_SampleCall(ast_function_call *call);
     ast_expression *Rewrite_RayQueryCall(ast_function_call *call);
+    ast_expression *Rewrite_SubgroupCall(ast_function_call *call);
     ast_expression *Rewrite_GlSpecial(const char *var_name);
     ast_expression *Rewrite_Expression(ast_expression *expr);
     void Rewrite_SimpleStatement(ast_simple_statement *stmt, global_vector<ast_statement *> &pre);
@@ -98,5 +102,6 @@ class LowerHLSL {
 
   public:
     void Apply(TrUnit *tu);
+    const std::string &error() const { return error_; }
 };
 } // namespace glslx

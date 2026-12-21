@@ -95,5 +95,7 @@ class WriterHLSL : public WriterBase {
 // Runs the LowerHLSL AST pass on a clone of `tu` and prints the result with WriterHLSL.
 // Use this (not WriterHLSL::Write directly) whenever the tree may contain byteaddress-buffer
 // stores: WriterHLSL itself is a near-1:1 printer and no longer rewrites those while printing.
-void Write_HLSL(const TrUnit *tu, std::ostream &out_stream, writer_config_t config = {});
+// Returns false without writing anything when lowering cannot translate something; `error`
+// then receives the diagnostic.
+bool Write_HLSL(const TrUnit *tu, std::ostream &out_stream, writer_config_t config = {}, std::string *error = nullptr);
 } // namespace glslx

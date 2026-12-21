@@ -39,6 +39,18 @@ extern const HashMap32<std::string, std::string> g_hlsl_function_mapping{
     {"subgroupAdd", "WaveActiveSum"},
     {"subgroupElect", "WaveIsFirstLane"},
     {"subgroupExclusiveAdd", "WavePrefixSum"},
+    {"subgroupBallot", "WaveActiveBallot"},
+    {"subgroupAllEqual", "WaveActiveAllEqual"},
+    {"subgroupMul", "WaveActiveProduct"},
+    {"subgroupMin", "WaveActiveMin"},
+    {"subgroupMax", "WaveActiveMax"},
+    {"subgroupAnd", "WaveActiveBitAnd"},
+    {"subgroupOr", "WaveActiveBitOr"},
+    {"subgroupXor", "WaveActiveBitXor"},
+    {"subgroupExclusiveMul", "WavePrefixProduct"},
+    {"subgroupBroadcast", "WaveReadLaneAt"},
+    {"subgroupBroadcastFirst", "WaveReadLaneFirst"},
+    {"subgroupShuffle", "WaveReadLaneAt"},
     {"bitCount", "countbits"},
     {"findLSB", "firstbitlow"},
     {"findMSB", "firstbithigh"},
@@ -2072,6 +2084,62 @@ glslx::ast_expression *glslx::LowerHLSL::Rewrite_RayQueryCall(ast_function_call 
     return nullptr;
 }
 
+// shuffle_relative and quad ops have no Wave intrinsic: one WaveReadLaneAt over lane-index arithmetic
+// (GLSL subgroup invocation ID == HLSL lane index; out-of-range reads are undefined in both languages).
+glslx::ast_expression *glslx::LowerHLSL::Rewrite_SubgroupCall(ast_function_call *call) {
+    static const struct {
+        const char *name;
+        int params;
+        int kind; // 0 ShuffleXor, 1 ShuffleUp, 2 ShuffleDown, 3 QuadBroadcast, 4..6 QuadSwap H/V/D
+    } g_ops[] = {
+        {"subgroupShuffleXor", 2, 0},   {"subgroupShuffleUp", 2, 1},       {"subgroupShuffleDown", 2, 2},
+        {"subgroupQuadBroadcast", 2, 3}, {"subgroupQuadSwapHorizontal", 1, 4}, {"subgroupQuadSwapVertical", 1, 5},
+        {"subgroupQuadSwapDiagonal", 1, 6},
+    };
+    for (const auto &entry : g_ops) {
+        if (strcmp(call->name, entry.name) != 0 || int(call->parameters.size()) != entry.params) {
+            continue;
+        }
+        auto make_uint = [this](uint32_t value) {
+            return static_cast<ast_expression *>(tu_->make<ast_uint_constant>(value));
+        };
+        auto make_op = [this](eOperator oper, ast_expression *lhs, ast_expression *rhs) {
+            auto *operation = tu_->make<ast_operation_expression>(oper);
+            operation->operand1 = lhs;
+            operation->operand2 = rhs;
+            return static_cast<ast_expression *>(operation);
+        };
+        auto make_lane = [this]() {
+            auto *lane_call = tu_->make<ast_function_call>(tu_->alloc.allocator);
+            lane_call->name = tu_->makestr("WaveGetLaneIndex");
+            return static_cast<ast_expression *>(lane_call);
+        };
+
+        ast_expression *lane = nullptr;
+        switch (entry.kind) {
+        case 0: lane = make_op(eOperator::bit_xor, make_lane(), call->parameters[1]); break;
+        case 1: lane = make_op(eOperator::minus, make_lane(), call->parameters[1]); break;
+        case 2: lane = make_op(eOperator::plus, make_lane(), call->parameters[1]); break;
+        case 3:
+            lane = make_op(eOperator::bit_or,
+                           make_op(eOperator::bit_and, make_lane(),
+                                   tu_->make<ast_unary_bit_not_expression>(make_uint(3))),
+                           call->parameters[1]);
+            break;
+        case 4: lane = make_op(eOperator::bit_xor, make_lane(), make_uint(1)); break;
+        case 5: lane = make_op(eOperator::bit_xor, make_lane(), make_uint(2)); break;
+        case 6: lane = make_op(eOperator::bit_xor, make_lane(), make_uint(3)); break;
+        }
+
+        auto *read = tu_->make<ast_function_call>(tu_->alloc.allocator);
+        read->name = tu_->makestr("WaveReadLaneAt");
+        read->parameters.push_back(call->parameters[0]);
+        read->parameters.push_back(lane);
+        return read;
+    }
+    return nullptr;
+}
+
 glslx::ast_expression *glslx::LowerHLSL::Hoist_TextureSize(ast_function_call *call,
                                                            global_vector<ast_statement *> &pre) {
     const texture_arg_t targ = Resolve_TextureArg(call);
@@ -2306,9 +2374,19 @@ glslx::ast_expression *glslx::LowerHLSL::Rewrite_Expression(ast_expression *expr
         if (ast_expression *replacement = Rewrite_RayQueryCall(call)) {
             return replacement;
         }
+        if (ast_expression *replacement = Rewrite_SubgroupCall(call)) {
+            return replacement;
+        }
         const bool user_function = call->func && !(call->func->attributes & eFunctionAttribute::Builtin);
         if (!user_function && !g_atomic_functions.Find(call->name) && g_hlsl_function_mapping.Find(call->name)) {
             pending_renames_.push_back(call);
+        }
+        // Every GL_KHR_shader_subgroup builtin is named `subgroup*`; one without an HLSL mapping must not
+        // reach the writer as untranslated text.
+        if (!user_function && !g_hlsl_function_mapping.Find(call->name) && strncmp(call->name, "subgroup", 8) == 0) {
+            if (error_.empty()) {
+                error_ = std::string("cannot translate subgroup builtin '") + call->name + "' to HLSL";
+            }
         }
         if (user_function &&
             std::any_of(call->parameters.begin(), call->parameters.end(),

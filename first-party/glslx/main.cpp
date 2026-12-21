@@ -181,7 +181,11 @@ int main(int argc, char *argv[]) {
             glslx::Write_GLSL(tu.get(), out_file);
         } else if (strcmp(target, "HLSL") == 0) {
             std::ofstream out_file(output_name, std::ios::binary);
-            glslx::Write_HLSL(tu.get(), out_file);
+            std::string error;
+            if (!glslx::Write_HLSL(tu.get(), out_file, {}, &error)) {
+                printf("Failed to write HLSL: %s\n", error.c_str());
+                return -1;
+            }
         } else {
             printf("Unsupported target %s\n", target);
         }
