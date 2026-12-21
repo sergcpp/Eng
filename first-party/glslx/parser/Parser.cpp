@@ -490,8 +490,11 @@ bool glslx::Parser::ParseTopLevelItem(top_level_t &level, top_level_t *continuat
         if (is_type(eTokType::Identifier)) {
             is_typename = FindType(tok_.as_identifier) != nullptr;
         }
+        // `buffer Name {` is a block (re)definition even when Name is a known (forward-declared) type.
+        const bool block_redefinition =
+            is_typename && is_type(eTokType::Identifier) && lexer_.Peek().type == eTokType::Scope_Begin;
 
-        if ((is_type(eTokType::Identifier) || is_type(eTokType::Semicolon)) && !is_typename &&
+        if ((is_type(eTokType::Identifier) || is_type(eTokType::Semicolon)) && (!is_typename || block_redefinition) &&
             is_interface_block_storage(item.storage)) {
             ast_interface_block *unique = ParseInterfaceBlock(item.storage);
             if (!unique) {
@@ -500,6 +503,22 @@ bool glslx::Parser::ParseTopLevelItem(top_level_t &level, top_level_t *continuat
             unique->layout_qualifiers = std::move(item.layout_qualifiers);
             unique->memory_flags = item.memory_flags;
             ast_->interface_blocks.push_back(unique);
+            // Reference blocks are pure handle *types* only when they declare no instance.
+            if (is_type(eTokType::Semicolon)) {
+                for (const ast_layout_qualifier *q : unique->layout_qualifiers) {
+                    if (strcmp(q->name, "buffer_reference") == 0) {
+                        unique->buffer_reference = true;
+                        break;
+                    }
+                }
+            }
+            if (unique->name) {
+                if (auto *slot = ast_->structures_by_name.Find(unique->name)) {
+                    *slot = unique; // a complete definition replaces a forward declaration
+                } else {
+                    ast_->structures_by_name.Insert(unique->name, unique);
+                }
+            }
             if (is_type(eTokType::Semicolon)) {
                 return true;
             } else {
@@ -1468,6 +1487,11 @@ template <typename T> T *glslx::Parser::ParseBlock(const char *type) {
         }
     }
 
+    // GL_EXT_buffer_reference forward declaration (`buffer Name;`) has no member list.
+    if (is_type(eTokType::Semicolon)) {
+        return unique;
+    }
+
     if (!is_type(eTokType::Scope_Begin)) {
         fatal("expected '{' for %s definition", type);
         return nullptr;
@@ -1819,6 +1843,14 @@ glslx::ast_expression *glslx::Parser::ParseUnary(const Bitmask<eEndCondition> co
             if (type && !type->builtin) {
                 ast_variable *field = nullptr;
                 const auto *kind = static_cast<const ast_struct *>(type);
+                if (kind->buffer_reference && kind->fields.empty() && kind->name) {
+                    // Forward-declared buffer_reference type: the complete definition holds the fields.
+                    if (ast_struct **complete = ast_->structures_by_name.Find(kind->name)) {
+                        if (*complete && *complete != kind) {
+                            kind = *complete;
+                        }
+                    }
+                }
                 for (int i = 0; i < int(kind->fields.size()); ++i) {
                     if (strcmp(kind->fields[i]->name, tok_.as_identifier) == 0) {
                         field = kind->fields[i];
@@ -1861,7 +1893,8 @@ glslx::ast_expression *glslx::Parser::ParseUnary(const Bitmask<eEndCondition> co
             while (true) {
                 if (find->type == eExprType::ArraySubscript) {
                     find = static_cast<ast_array_subscript *>(find)->operand;
-                } else if (find->type == eExprType::FieldOrSwizzle) {
+                } else if (find->type == eExprType::FieldOrSwizzle &&
+                           static_cast<ast_field_or_swizzle *>(find)->field) {
                     find = static_cast<ast_field_or_swizzle *>(find)->field;
                 } else {
                     break;
@@ -3677,10 +3710,10 @@ const glslx::ast_type *glslx::Evaluate_ExpressionResultType(const TrUnit *tu, co
             --array_dims;
             return operand_type;
         }
-        if (operand_type && get_vector_size(operand_type) > 1) {
+        if (operand_type && operand_type->builtin && get_vector_size(operand_type) > 1) {
             return to_scalar_type(tu, operand_type);
         }
-        if (operand_type && is_matrix_type(operand_type)) {
+        if (operand_type && is_matrix_type(operand_type) > 0) {
             return to_matrix_subscript_type(tu, operand_type);
         }
         return operand_type;

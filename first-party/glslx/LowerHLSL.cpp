@@ -12,6 +12,7 @@ bool is_int_image(const ast_type *base_type);
 bool is_uint_image(const ast_type *base_type);
 bool is_combined_sampler_argument(const ast_expression *expr);
 bool is_combined_texturesampler(const ast_type *base_type);
+ast_expression *Build_Swizzle(TrUnit *tu, ast_expression *operand, const char *name);
 
 extern const HashSet32<const char *> g_atomic_functions{
     {"atomicAdd", "atomicAnd", "atomicOr", "atomicXor", "atomicMin", "atomicMax", "atomicCompSwap", "atomicExchange"}};
@@ -135,13 +136,38 @@ static bool Get_MatrixShape(const ast_type *type, int &cols, int &rows) {
 }
 
 // std430 column layout: each column is a vector of the scalar type, and the stride is the column
-// vector's size rounded up to its alignment.
-static int Calc_MatrixColumnStride(const int rows, const bool is_double) {
+// vector's size rounded up to its alignment. scalar layout keeps columns packed at component size.
+static int Calc_MatrixColumnStride(const int rows, const bool is_double, const bool scalar_layout) {
+    if (scalar_layout) {
+        return rows * (is_double ? 8 : 4);
+    }
     return is_double ? (rows == 2 ? 16 : 32) : (rows == 2 ? 8 : 16);
 }
 
-static int Calc_MatrixColumnAlignment(const int rows, const bool is_double) {
-    return is_double ? 16 : Calc_MatrixColumnStride(rows, false);
+static int Calc_MatrixColumnStride(const int rows, const bool is_double) {
+    return Calc_MatrixColumnStride(rows, is_double, false);
+}
+
+static int Calc_MatrixColumnAlignment(const int rows, const bool is_double, const bool scalar_layout) {
+    if (scalar_layout) {
+        return is_double ? 8 : 4;
+    }
+    return is_double ? 16 : Calc_MatrixColumnStride(rows, is_double, false);
+}
+
+// A buffer_reference block used as a *value* (handle) is an eight-byte pointer; only field access
+// through it uses the block's own layout.
+static bool Is_ReferenceBlockType(const ast_type *type) {
+    return type && !type->builtin && static_cast<const ast_struct *>(type)->buffer_reference;
+}
+
+static bool Is_ScalarLayout(const ast_interface_block *block) {
+    for (const ast_layout_qualifier *q : block->layout_qualifiers) {
+        if (strcmp(q->name, "scalar") == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static eKeyword Get_MatrixColumnKeyword(const int rows, const bool is_double) {
@@ -256,11 +282,14 @@ static int Calc_ArrayCount(const ast_expression *size) {
     return 0;
 }
 
-int Calc_TypeAlignment(const ast_type *type) {
+int Calc_TypeAlignment(const ast_type *type, const bool scalar_layout) {
+    if (Is_ReferenceBlockType(type)) {
+        return 8;
+    }
     int cols = 0, rows = 0;
     bool is_double = false;
     if (Get_MatrixShape(type, cols, rows, is_double)) {
-        return Calc_MatrixColumnAlignment(rows, is_double);
+        return Calc_MatrixColumnAlignment(rows, is_double, scalar_layout);
     }
     if (type->builtin) {
         switch (static_cast<const ast_builtin *>(type)->type) {
@@ -271,21 +300,23 @@ int Calc_TypeAlignment(const ast_type *type) {
         case eKeyword::K_int64_t:
         case eKeyword::K_uint64_t:
         case eKeyword::K_double:
+            return 8;
         case eKeyword::K_ivec2:
         case eKeyword::K_uvec2:
         case eKeyword::K_vec2:
-            return 8;
+            return scalar_layout ? 4 : 8;
         case eKeyword::K_ivec3:
         case eKeyword::K_uvec3:
         case eKeyword::K_vec3:
         case eKeyword::K_ivec4:
         case eKeyword::K_uvec4:
         case eKeyword::K_vec4:
-            return 16;
+            return scalar_layout ? 4 : 16;
         case eKeyword::K_bvec2:
-            return 8;
+            return scalar_layout ? 4 : 8;
         case eKeyword::K_bvec3:
         case eKeyword::K_bvec4:
+            return scalar_layout ? 4 : 16;
         case eKeyword::K_dvec2:
         case eKeyword::K_dvec3:
         case eKeyword::K_dvec4:
@@ -295,34 +326,37 @@ int Calc_TypeAlignment(const ast_type *type) {
         case eKeyword::K_u64vec2:
         case eKeyword::K_u64vec3:
         case eKeyword::K_u64vec4:
-            return 16;
+            return scalar_layout ? 8 : 16;
         case eKeyword::K_i16vec2:
         case eKeyword::K_u16vec2:
         case eKeyword::K_f16vec2:
-            return 4;
+            return scalar_layout ? 2 : 4;
         case eKeyword::K_i16vec3:
         case eKeyword::K_i16vec4:
         case eKeyword::K_u16vec3:
         case eKeyword::K_u16vec4:
         case eKeyword::K_f16vec3:
         case eKeyword::K_f16vec4:
-            return 8;
+            return scalar_layout ? 2 : 8;
         default:
             return 4;
         }
     }
     int alignment = 1;
     for (const ast_variable *v : static_cast<const ast_struct *>(type)->fields) {
-        alignment = std::max(alignment, Calc_TypeAlignment(v->base_type));
+        alignment = std::max(alignment, Calc_TypeAlignment(v->base_type, scalar_layout));
     }
     return alignment;
 }
 
-int Calc_TypeSize(const ast_type *type) {
+int Calc_TypeSize(const ast_type *type, const bool scalar_layout) {
+    if (Is_ReferenceBlockType(type)) {
+        return 8;
+    }
     int cols = 0, rows = 0;
     bool is_double = false;
     if (Get_MatrixShape(type, cols, rows, is_double)) {
-        return cols * Calc_MatrixColumnStride(rows, is_double);
+        return cols * Calc_MatrixColumnStride(rows, is_double, scalar_layout);
     }
     if (type->builtin) {
         switch (static_cast<const ast_builtin *>(type)->type) {
@@ -385,30 +419,43 @@ int Calc_TypeSize(const ast_type *type) {
     int offset = 0;
     const auto *struct_type = static_cast<const ast_struct *>(type);
     for (const ast_variable *v : struct_type->fields) {
-        offset = Align_To(offset, Calc_TypeAlignment(v->base_type)) + Calc_VariableSize(v);
+        offset = Align_To(offset, Calc_TypeAlignment(v->base_type, scalar_layout)) + Calc_VariableSize(v, 0, scalar_layout);
     }
-    return Align_To(offset, Calc_TypeAlignment(type));
+    return Align_To(offset, Calc_TypeAlignment(type, scalar_layout));
 }
 
-int Calc_ArrayStride(const ast_type *type) { return Align_To(Calc_TypeSize(type), Calc_TypeAlignment(type)); }
+int Calc_ArrayStride(const ast_type *type, const bool scalar_layout) {
+    return Align_To(Calc_TypeSize(type, scalar_layout), Calc_TypeAlignment(type, scalar_layout));
+}
 
-int Calc_VariableSize(const ast_variable *v, const int array_dim) {
+int Calc_BlockContentStride(const ast_struct *block, const bool scalar_layout) {
+    int offset = 0;
+    int alignment = 1;
+    for (const ast_variable *v : block->fields) {
+        alignment = std::max(alignment, Calc_TypeAlignment(v->base_type, scalar_layout));
+        offset = Align_To(offset, Calc_TypeAlignment(v->base_type, scalar_layout)) +
+                 Calc_VariableSize(v, 0, scalar_layout);
+    }
+    return Align_To(offset, alignment);
+}
+
+int Calc_VariableSize(const ast_variable *v, const int array_dim, const bool scalar_layout) {
     if ((v->flags & eVariableFlags::Array) == 0) {
-        return Calc_TypeSize(v->base_type);
+        return Calc_TypeSize(v->base_type, scalar_layout);
     }
     if (int(v->array_sizes.size()) > array_dim && v->array_sizes[array_dim]) {
-        return Calc_ArrayCount(v->array_sizes[array_dim]) * Calc_VariableSize(v, array_dim + 1);
+        return Calc_ArrayCount(v->array_sizes[array_dim]) * Calc_VariableSize(v, array_dim + 1, scalar_layout);
     }
-    return Calc_ArrayStride(v->base_type);
+    return Calc_ArrayStride(v->base_type, scalar_layout);
 }
 
-int Calc_FieldOffset(const ast_type *type, const char *field_name) {
+int Calc_FieldOffset(const ast_type *type, const char *field_name, const bool scalar_layout) {
     if (type->builtin) {
         int stride = Calc_ComponentSize(static_cast<const ast_builtin *>(type)->type);
         int cols = 0, rows = 0;
         bool is_double = false;
         if (Get_MatrixShape(type, cols, rows, is_double)) {
-            stride = Calc_MatrixColumnStride(rows, is_double);
+            stride = Calc_MatrixColumnStride(rows, is_double, scalar_layout);
         }
         if (field_name[0] == 'x') {
             return 0;
@@ -423,11 +470,11 @@ int Calc_FieldOffset(const ast_type *type, const char *field_name) {
         const auto *struct_type = static_cast<const ast_struct *>(type);
         int offset = 0;
         for (const ast_variable *v : struct_type->fields) {
-            offset = Align_To(offset, Calc_TypeAlignment(v->base_type));
+            offset = Align_To(offset, Calc_TypeAlignment(v->base_type, scalar_layout));
             if (strcmp(v->name, field_name) == 0) {
                 return offset;
             }
-            offset += Calc_VariableSize(v);
+            offset += Calc_VariableSize(v, 0, scalar_layout);
         }
         return -1;
     }
@@ -436,7 +483,7 @@ int Calc_FieldOffset(const ast_type *type, const char *field_name) {
 global_vector<byteaddress_buf_t> Collect_ByteaddressBuffers(const TrUnit *tu) {
     global_vector<byteaddress_buf_t> ret;
     for (const ast_interface_block *block : tu->interface_blocks) {
-        if (block->storage != eStorage::Buffer) {
+        if (block->storage != eStorage::Buffer || block->buffer_reference) {
             continue;
         }
         const char *name = block->name;
@@ -513,9 +560,235 @@ static const ast_variable *Resolve_ArrayBaseVariable(const ast_expression *expre
 }
 } // namespace glslx
 
+// Forward-declared reference blocks (`layout(buffer_reference) buffer Name;`) carry no fields; the
+// complete definition of the same name holds the block layout used for member offsets.
+const glslx::ast_interface_block *glslx::LowerHLSL::CompleteRefBlock(const ast_interface_block *block) {
+    if (!block->fields.empty() || !block->name) {
+        return block;
+    }
+    for (const ast_interface_block *b : tu_->interface_blocks) {
+        if (b != block && b->buffer_reference && b->name && strcmp(b->name, block->name) == 0 &&
+            !b->fields.empty()) {
+            return b;
+        }
+    }
+    return block;
+}
+
+// The handle value expression to dereference through: a handle variable or array element is used
+// as-is, a constructor packs its integer/uvec2/ref argument, and a reference-typed buffer member
+// reads its 8-byte slot. `out_block` receives the referenced block (for its layout mode).
+glslx::ast_expression *glslx::LowerHLSL::Build_HandleValue(ast_expression *expression,
+                                                           const ast_interface_block **out_block) {
+    int array_dims = 0;
+    const ast_type *type = Evaluate_ExpressionResultType(tu_, expression, array_dims);
+    assert(type && !type->builtin && static_cast<const ast_struct *>(type)->buffer_reference &&
+           "handle base is not a reference value");
+    if (!type) {
+        return nullptr;
+    }
+    const ast_interface_block *block = CompleteRefBlock(static_cast<const ast_interface_block *>(type));
+    if (out_block) {
+        *out_block = block;
+    }
+
+    switch (expression->type) {
+    case eExprType::VariableIdentifier: {
+        // A block-scoped handle name (anonymous SSBO instance field) stores the handle in the
+        // buffer; a local/param/global handle variable is used as-is. Checked against the buffer
+        // names directly (calling Find back would recurse through this leaf rule).
+        const auto *ident = static_cast<const ast_variable_identifier *>(expression);
+        auto it = std::find_if(bufs_.begin(), bufs_.end(), [ident](const byteaddress_buf_t &buf) {
+            return strcmp(ident->variable->name, buf.name) == 0;
+        });
+        if (it != bufs_.end()) {
+            global_vector<access_index_t> empty;
+            return Build_Load(ident->variable, Build_OffsetSum(empty, 0), ident->variable->base_type);
+        }
+        return expression;
+    }
+    case eExprType::ArraySubscript: {
+        // An element of a handle array: valid as-is once the variable's type is rewritten to uint.
+        auto *subscript = static_cast<ast_array_subscript *>(expression);
+        int operand_dims = 0;
+        const ast_type *operand_type = Evaluate_ExpressionResultType(tu_, subscript->operand, operand_dims);
+        if (operand_type && Is_ReferenceBlockType(operand_type)) {
+            if (operand_dims == 0) {
+                assert(false && "block-array subscript is not a handle value");
+                return nullptr;
+            }
+            if (Build_HandleValue(subscript->operand, out_block) == nullptr) {
+                return nullptr;
+            }
+        }
+        subscript->index = Rewrite_Expression(subscript->index);
+        return expression;
+    }
+    case eExprType::ConstructorCall: {
+        auto *call = static_cast<ast_constructor_call *>(expression);
+        assert(call->parameters.size() == 1 && "reference constructor with wrong argument count");
+        if (call->parameters.size() != 1) {
+            return nullptr;
+        }
+        int arg_dims = 0;
+        const ast_type *arg_type = Evaluate_ExpressionResultType(tu_, call->parameters[0], arg_dims);
+        if (!arg_type) {
+            assert(false && "cannot type a buffer_reference constructor argument");
+            return nullptr;
+        }
+        if (arg_dims != 0 || Is_ReferenceBlockType(arg_type)) {
+            return Build_HandleValue(call->parameters[0], out_block);
+        }
+        ast_expression *arg = Rewrite_Expression(call->parameters[0]);
+        if (arg_type->builtin) {
+            switch (static_cast<const ast_builtin *>(arg_type)->type) {
+            case eKeyword::K_uint:
+            case eKeyword::K_int:
+                return arg;
+            case eKeyword::K_uint64_t:
+            case eKeyword::K_int64_t:
+            case eKeyword::K_uvec2: {
+                if (static_cast<const ast_builtin *>(arg_type)->type == eKeyword::K_uvec2) {
+                    return Build_Swizzle(tu_, arg, "x");
+                }
+                auto *cast = tu_->make<ast_function_call>(tu_->alloc.allocator);
+                cast->name = tu_->makestr("uint");
+                cast->parameters.push_back(arg);
+                return cast;
+            }
+            default:
+                break;
+            }
+        }
+        assert(false && "buffer_reference constructor from an unsupported type");
+        return nullptr;
+    }
+    case eExprType::FunctionCall: {
+        auto *call = static_cast<ast_function_call *>(expression);
+        for (int i = 0; i < int(call->parameters.size()); ++i) {
+            call->parameters[i] = Rewrite_Expression(call->parameters[i]);
+        }
+        return expression;
+    }
+    case eExprType::FieldOrSwizzle: {
+        // Reference-typed member of a storage block (or a dereference chain) reads the slot; of a
+        // user struct it is the uint value itself (valid once the field type is rewritten).
+        auto *field = static_cast<ast_field_or_swizzle *>(expression);
+        global_vector<access_index_t> sub_indices;
+        const buf_access_t sub = Find_BufferAccessExpression(expression, 0, sub_indices, false, false, true);
+        if (sub.buf_index >= 0 || (sub.buf_index == -2 && sub.deref)) {
+            return Build_Load(sub.var, Build_OffsetSum(sub_indices, sub.offset, sub.base), type);
+        }
+        field->operand = Rewrite_Expression(field->operand);
+        return expression;
+    }
+    case eExprType::Ternary: {
+        auto *ternary = static_cast<ast_ternary_expression *>(expression);
+        ternary->on_true = Rewrite_Expression(ternary->on_true);
+        ternary->on_false = Rewrite_Expression(ternary->on_false);
+        return expression;
+    }
+    case eExprType::Sequence: {
+        auto *seq = static_cast<ast_sequence_expression *>(expression);
+        seq->operand1 = Rewrite_Expression(seq->operand1);
+        seq->operand2 = Rewrite_Expression(seq->operand2);
+        return expression;
+    }
+    default:
+        assert(false && "unsupported buffer_reference handle base expression");
+        return nullptr;
+    }
+}
+
 glslx::LowerHLSL::buf_access_t
 glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, const int offset,
                                               global_vector<access_index_t> &out_indices) {
+    // Terms are summed while walking down, so the referenced block's layout mode must be known
+    // before the walk: the first handle-typed operand found in the chain selects it.
+    bool scalar_mode = false;
+    for (const ast_expression *cur = expression; cur;) {
+        const ast_expression *operand = nullptr;
+        if (cur->type == eExprType::ArraySubscript) {
+            operand = static_cast<const ast_array_subscript *>(cur)->operand;
+        } else if (cur->type == eExprType::FieldOrSwizzle) {
+            operand = static_cast<const ast_field_or_swizzle *>(cur)->operand;
+        } else {
+            break;
+        }
+        int dims = 0;
+        const ast_type *t = Evaluate_ExpressionResultType(tu_, operand, dims);
+        if (t && Is_ReferenceBlockType(t)) {
+            scalar_mode = Is_ScalarLayout(CompleteRefBlock(static_cast<const ast_interface_block *>(t)));
+            break;
+        }
+        cur = operand;
+    }
+    return Find_BufferAccessExpression(expression, offset, out_indices, scalar_mode, false, false);
+}
+
+// Does this expression itself denote a handle value (as opposed to a dereference step through one)?
+bool glslx::LowerHLSL::Is_HandleValueNode(const ast_expression *expression) {
+    int dims = 0;
+    const ast_type *type = Evaluate_ExpressionResultType(tu_, expression, dims);
+    if (!type || !Is_ReferenceBlockType(type) || dims != 0) {
+        return false;
+    }
+    switch (expression->type) {
+    case eExprType::FieldOrSwizzle:
+        // Reference-typed field access chains through Find's rule (which can serve it as a load,
+        // a struct-member value, or a store slot depending on context); it never roots a chain.
+        return false;
+    case eExprType::ArraySubscript: {
+        // `[i]` on a plain handle indexes the block as an array (a term); selecting a handle-array
+        // element yields a handle value.
+        int operand_dims = 0;
+        const ast_type *operand_type =
+            Evaluate_ExpressionResultType(tu_, static_cast<const ast_array_subscript *>(expression)->operand,
+                                          operand_dims);
+        return operand_type && Is_ReferenceBlockType(operand_type) && operand_dims > 0;
+    }
+    default:
+        return true;
+    }
+}
+
+// Chain termination: a block-stride subscript (`h[i]`) folds into the offset sum; every other
+// reference-typed operand becomes the dereference base.
+bool glslx::LowerHLSL::HandleChainTerminus(const ast_expression *expression) {
+    if (expression->type == eExprType::ArraySubscript) {
+        int dims = 0;
+        const ast_type *operand_type =
+            Evaluate_ExpressionResultType(tu_, static_cast<const ast_array_subscript *>(expression)->operand, dims);
+        return !(operand_type && Is_ReferenceBlockType(operand_type) && dims == 0);
+    }
+    return true;
+}
+
+glslx::LowerHLSL::buf_access_t
+glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, const int offset,
+                                              global_vector<access_index_t> &out_indices, const bool scalar_mode,
+                                              const bool deref_term, const bool probe) {
+    bool handle_leaf = !probe && Is_HandleValueNode(expression);
+    if (handle_leaf && expression->type == eExprType::VariableIdentifier) {
+        const auto *var = static_cast<const ast_variable_identifier *>(expression);
+        handle_leaf = !std::any_of(bufs_.begin(), bufs_.end(), [var](const byteaddress_buf_t &buf) {
+            return strcmp(var->variable->name, buf.name) == 0;
+        });
+    }
+    if (handle_leaf) {
+        // A handle value (variable, constructor, call, ternary, struct member, selection chain):
+        // the terms accumulated so far dereference through it into the heap view.
+        const ast_interface_block *block = nullptr;
+        ast_expression *base = Build_HandleValue(const_cast<ast_expression *>(expression), &block);
+        if (!base) {
+            return {};
+        }
+        if (deref_term) {
+            heap_used_ = true;
+        }
+        return {-2, offset, heap_var_, base, deref_term, block ? Is_ScalarLayout(block) : false};
+    }
+
     if (expression->type == eExprType::VariableIdentifier) {
         const auto *var = static_cast<const ast_variable_identifier *>(expression);
         auto it = std::find_if(bufs_.begin(), bufs_.end(), [var](const byteaddress_buf_t &buf) {
@@ -526,7 +799,7 @@ glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, 
         }
         return {int(std::distance(bufs_.begin(), it)), offset, var->variable};
     } else if (expression->type == eExprType::ArraySubscript) {
-        const auto *subscript = static_cast<const ast_array_subscript *>(expression);
+        auto *subscript = static_cast<ast_array_subscript *>(const_cast<ast_expression *>(expression));
         int array_dims = 0;
         const ast_type *operand_type = Evaluate_ExpressionResultType(tu_, subscript->operand, array_dims);
         if (!operand_type) {
@@ -534,13 +807,28 @@ glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, 
             // call), so this cannot be a buffer-access chain.
             return {};
         }
-        int operand_size = Calc_ArrayStride(operand_type);
+        if (Is_ReferenceBlockType(operand_type) && array_dims == 0) {
+            // Subscripting the reference itself (EXT_buffer_reference2) steps by the block layout.
+            const ast_interface_block *block =
+                CompleteRefBlock(static_cast<const ast_interface_block *>(operand_type));
+            out_indices.push_back({subscript->index, Calc_BlockContentStride(block, Is_ScalarLayout(block))});
+            if (!HandleChainTerminus(subscript->operand)) {
+                return Find_BufferAccessExpression(subscript->operand, offset, out_indices, scalar_mode, true, false);
+            }
+            ast_expression *base = Build_HandleValue(subscript->operand, &block);
+            if (!base) {
+                return {};
+            }
+            heap_used_ = true;
+            return {-2, offset, heap_var_, base, true, Is_ScalarLayout(block)};
+        }
+        int operand_size = Calc_ArrayStride(operand_type, scalar_mode);
         if (array_dims == 0 && operand_type->builtin) {
             // Subscripting a matrix selects a column, subscripting a vector selects a component.
             int cols = 0, rows = 0;
             bool is_double = false;
             if (Get_MatrixShape(operand_type, cols, rows, is_double)) {
-                operand_size = Calc_MatrixColumnStride(rows, is_double);
+                operand_size = Calc_MatrixColumnStride(rows, is_double, scalar_mode);
             } else {
                 operand_size = Calc_ComponentSize(static_cast<const ast_builtin *>(operand_type)->type);
             }
@@ -555,23 +843,44 @@ glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, 
             }
         }
         out_indices.push_back({subscript->index, operand_size});
-        return Find_BufferAccessExpression(subscript->operand, offset, out_indices);
+        return Find_BufferAccessExpression(subscript->operand, offset, out_indices, scalar_mode, deref_term, false);
     } else if (expression->type == eExprType::FieldOrSwizzle) {
-        const auto *field = static_cast<const ast_field_or_swizzle *>(expression);
+        auto *field = static_cast<ast_field_or_swizzle *>(const_cast<ast_expression *>(expression));
         int array_dims = 0;
         const ast_type *operand_type = Evaluate_ExpressionResultType(tu_, field->operand, array_dims);
         if (!operand_type) {
             return {};
         }
-        const int field_offset = Calc_FieldOffset(operand_type, field->name);
-        return Find_BufferAccessExpression(field->operand, offset + field_offset, out_indices);
+        if (array_dims == 0 && Is_ReferenceBlockType(operand_type)) {
+            const ast_interface_block *block =
+                CompleteRefBlock(static_cast<const ast_interface_block *>(operand_type));
+            const bool scalar_layout = Is_ScalarLayout(block);
+            const int field_offset = Calc_FieldOffset(block, field->name, scalar_layout);
+            if (field_offset == -1) {
+                return {};
+            }
+            if (!HandleChainTerminus(field->operand)) {
+                return Find_BufferAccessExpression(field->operand, offset + field_offset, out_indices, scalar_layout,
+                                                   true, false);
+            }
+            ast_expression *base = Build_HandleValue(field->operand, &block);
+            if (!base) {
+                return {};
+            }
+            heap_used_ = true;
+            return {-2, offset + field_offset, heap_var_, base, true, scalar_layout};
+        }
+        const int field_offset = Calc_FieldOffset(operand_type, field->name, scalar_mode);
+        return Find_BufferAccessExpression(field->operand, offset + field_offset, out_indices, scalar_mode,
+                                           deref_term, false);
     }
     return {};
 }
 
+
 glslx::ast_expression *glslx::LowerHLSL::Build_OffsetSum(const global_vector<access_index_t> &indices,
-                                                         const int final_offset) {
-    ast_expression *offset_sum = nullptr;
+                                                         const int final_offset, ast_expression *base) {
+    ast_expression *offset_sum = base;
     for (const access_index_t &idx : indices) {
         auto *term = tu_->make<ast_operation_expression>(eOperator::multiply);
         term->operand1 = idx.index;
@@ -596,6 +905,14 @@ glslx::ast_expression *glslx::LowerHLSL::Build_OffsetSum(const global_vector<acc
 
 glslx::ast_expression *glslx::LowerHLSL::Build_Load(ast_variable *buf_var, ast_expression *offset_expr,
                                                     const ast_type *leaf_type) {
+    if (Is_ReferenceBlockType(leaf_type)) {
+        // A stored handle: its 8-byte slot, truncated to the heap-view offset.
+        auto *load = Build_Load(buf_var, offset_expr, tu_->FindOrAddBuiltin(eKeyword::K_uint64_t));
+        auto *cast = tu_->make<ast_function_call>(tu_->alloc.allocator);
+        cast->name = tu_->makestr("uint");
+        cast->parameters.push_back(load);
+        return cast;
+    }
     const auto *type = static_cast<const ast_builtin *>(leaf_type);
 
     const char *method_name = nullptr;
@@ -701,7 +1018,14 @@ glslx::ast_expression *glslx::LowerHLSL::Build_Load(ast_variable *buf_var, ast_e
 
 int glslx::LowerHLSL::Build_Stores(ast_variable *buf_var, const int offset, ast_expression *value, int array_dim,
                                    const ast_type *t, ast_variable *offset_var,
-                                   global_vector<ast_statement *> &out_statements) {
+                                   global_vector<ast_statement *> &out_statements, const bool scalar_layout) {
+    if (Is_ReferenceBlockType(t)) {
+        auto *widened = tu_->make<ast_function_call>(tu_->alloc.allocator);
+        widened->name = tu_->makestr("uint64_t");
+        widened->parameters.push_back(value);
+        return Build_Stores(buf_var, offset, widened, array_dim, tu_->FindOrAddBuiltin(eKeyword::K_uint64_t),
+                            offset_var, out_statements, scalar_layout);
+    }
     if (t->builtin) {
         const auto *type = static_cast<const ast_builtin *>(t);
 
@@ -709,12 +1033,13 @@ int glslx::LowerHLSL::Build_Stores(ast_variable *buf_var, const int offset, ast_
         bool is_double = false;
         if (Get_MatrixShape(t, cols, rows, is_double)) {
             const ast_type *column_type = tu_->FindOrAddBuiltin(Get_MatrixColumnKeyword(rows, is_double));
-            const int stride = Calc_MatrixColumnStride(rows, is_double);
+            const int stride = Calc_MatrixColumnStride(rows, is_double, scalar_layout);
             for (int i = 0; i < cols; ++i) {
                 auto *column = tu_->make<ast_array_subscript>();
                 column->operand = value;
                 column->index = tu_->make<ast_int_constant>(i);
-                Build_Stores(buf_var, offset + stride * i, column, array_dim, column_type, offset_var, out_statements);
+                Build_Stores(buf_var, offset + stride * i, column, array_dim, column_type, offset_var, out_statements,
+                             scalar_layout);
             }
             return cols * stride;
         }
@@ -727,9 +1052,9 @@ int glslx::LowerHLSL::Build_Stores(ast_variable *buf_var, const int offset, ast_
                 component->operand = value;
                 component->index = tu_->make<ast_int_constant>(i);
                 Build_Stores(buf_var, offset + stride * i, component, array_dim, component_type, offset_var,
-                             out_statements);
+                             out_statements, scalar_layout);
             }
-            return Calc_TypeSize(t);
+            return Calc_TypeSize(t, scalar_layout);
         }
 
         const char *method_name = nullptr;
@@ -855,34 +1180,36 @@ int glslx::LowerHLSL::Build_Stores(ast_variable *buf_var, const int offset, ast_
             auto *field_access = tu_->make<ast_field_or_swizzle>();
             field_access->operand = value;
             field_access->name = sub_v->name;
-            size = Align_To(size, Calc_TypeAlignment(sub_v->base_type));
-            size += Build_Stores(buf_var, offset + size, field_access, array_dim, sub_v, offset_var, out_statements);
+            size = Align_To(size, Calc_TypeAlignment(sub_v->base_type, scalar_layout));
+            size += Build_Stores(buf_var, offset + size, field_access, array_dim, sub_v, offset_var, out_statements,
+                                 scalar_layout);
         }
-        return Align_To(size, Calc_TypeAlignment(type));
+        return Align_To(size, Calc_TypeAlignment(type, scalar_layout));
     }
 }
 
 int glslx::LowerHLSL::Build_Stores(ast_variable *buf_var, const int offset, ast_expression *value, int array_dim,
                                    const ast_variable *v, ast_variable *offset_var,
-                                   global_vector<ast_statement *> &out_statements) {
+                                   global_vector<ast_statement *> &out_statements, const bool scalar_layout) {
     if ((v->flags & eVariableFlags::Array) && int(v->array_sizes.size()) > array_dim && v->array_sizes[array_dim]) {
         const int count = Calc_ArrayCount(v->array_sizes[array_dim]);
-        const int stride = Calc_VariableSize(v, array_dim + 1);
+        const int stride = Calc_VariableSize(v, array_dim + 1, scalar_layout);
         for (int i = 0; i < count; ++i) {
             auto *elem_access = tu_->make<ast_array_subscript>();
             elem_access->operand = value;
             elem_access->index = tu_->make<ast_int_constant>(i);
-            Build_Stores(buf_var, offset + i * stride, elem_access, array_dim + 1, v, offset_var, out_statements);
+            Build_Stores(buf_var, offset + i * stride, elem_access, array_dim + 1, v, offset_var, out_statements,
+                         scalar_layout);
         }
         return count * stride;
     }
 
-    return Build_Stores(buf_var, offset, value, array_dim, v->base_type, offset_var, out_statements);
+    return Build_Stores(buf_var, offset, value, array_dim, v->base_type, offset_var, out_statements, scalar_layout);
 }
 
 int glslx::LowerHLSL::Build_Loads(ast_variable *buf_var, const int offset, ast_expression *target, const int array_dim,
                                   const ast_type *t, ast_variable *offset_var,
-                                  global_vector<ast_statement *> &out_statements) {
+                                  global_vector<ast_statement *> &out_statements, const bool scalar_layout) {
     auto make_load_assign = [&](ast_expression *lhs, const int load_offset, const ast_type *leaf_type) {
         auto *load_offset_expr = tu_->make<ast_operation_expression>(eOperator::plus);
         load_offset_expr->operand1 = tu_->make<ast_variable_identifier>(offset_var);
@@ -894,6 +1221,11 @@ int glslx::LowerHLSL::Build_Loads(ast_variable *buf_var, const int offset, ast_e
         out_statements.push_back(tu_->make<ast_expression_statement>(assign));
     };
 
+    if (Is_ReferenceBlockType(t)) {
+        make_load_assign(target, offset, t);
+        return 8;
+    }
+
     if (!t->builtin) {
         int size = 0;
         const auto *type = static_cast<const ast_struct *>(t);
@@ -901,23 +1233,25 @@ int glslx::LowerHLSL::Build_Loads(ast_variable *buf_var, const int offset, ast_e
             auto *field_access = tu_->make<ast_field_or_swizzle>();
             field_access->operand = target;
             field_access->name = sub_v->name;
-            size = Align_To(size, Calc_TypeAlignment(sub_v->base_type));
-            size += Build_Loads(buf_var, offset + size, field_access, array_dim, sub_v, offset_var, out_statements);
+            size = Align_To(size, Calc_TypeAlignment(sub_v->base_type, scalar_layout));
+            size += Build_Loads(buf_var, offset + size, field_access, array_dim, sub_v, offset_var, out_statements,
+                                scalar_layout);
         }
-        return Align_To(size, Calc_TypeAlignment(type));
+        return Align_To(size, Calc_TypeAlignment(type, scalar_layout));
     }
 
     int cols = 0, rows = 0;
     bool is_double = false;
     if (Get_MatrixShape(t, cols, rows, is_double)) {
         const ast_type *column_type = tu_->FindOrAddBuiltin(Get_MatrixColumnKeyword(rows, is_double));
-        const int stride = Calc_MatrixColumnStride(rows, is_double);
+        const int stride = Calc_MatrixColumnStride(rows, is_double, scalar_layout);
         for (int i = 0; i < cols; ++i) {
             auto *column = tu_->make<ast_array_subscript>();
             column->operand = target;
             column->index = tu_->make<ast_int_constant>(i);
             // Recurse (not Build_Load): double columns are decomposable vectors, not loadable leaves.
-            Build_Loads(buf_var, offset + stride * i, column, 0, column_type, offset_var, out_statements);
+            Build_Loads(buf_var, offset + stride * i, column, 0, column_type, offset_var, out_statements,
+                        scalar_layout);
         }
         return cols * stride;
     }
@@ -932,30 +1266,31 @@ int glslx::LowerHLSL::Build_Loads(ast_variable *buf_var, const int offset, ast_e
             component->index = tu_->make<ast_int_constant>(i);
             make_load_assign(component, offset + stride * i, component_type);
         }
-        return Calc_TypeSize(t);
+        return Calc_TypeSize(t, scalar_layout);
     }
 
     assert(Is_InlineableLeaf(t, 0) && "unsupported buffer member type");
     make_load_assign(target, offset, t);
-    return Calc_TypeSize(t);
+    return Calc_TypeSize(t, scalar_layout);
 }
 
 int glslx::LowerHLSL::Build_Loads(ast_variable *buf_var, const int offset, ast_expression *target, const int array_dim,
                                   const ast_variable *v, ast_variable *offset_var,
-                                  global_vector<ast_statement *> &out_statements) {
+                                  global_vector<ast_statement *> &out_statements, const bool scalar_layout) {
     if ((v->flags & eVariableFlags::Array) && int(v->array_sizes.size()) > array_dim && v->array_sizes[array_dim]) {
         const int count = Calc_ArrayCount(v->array_sizes[array_dim]);
-        const int stride = Calc_VariableSize(v, array_dim + 1);
+        const int stride = Calc_VariableSize(v, array_dim + 1, scalar_layout);
         for (int i = 0; i < count; ++i) {
             auto *elem_access = tu_->make<ast_array_subscript>();
             elem_access->operand = target;
             elem_access->index = tu_->make<ast_int_constant>(i);
-            Build_Loads(buf_var, offset + i * stride, elem_access, array_dim + 1, v, offset_var, out_statements);
+            Build_Loads(buf_var, offset + i * stride, elem_access, array_dim + 1, v, offset_var, out_statements,
+                        scalar_layout);
         }
         return count * stride;
     }
 
-    return Build_Loads(buf_var, offset, target, array_dim, v->base_type, offset_var, out_statements);
+    return Build_Loads(buf_var, offset, target, array_dim, v->base_type, offset_var, out_statements, scalar_layout);
 }
 
 glslx::ast_expression *glslx::LowerHLSL::Hoist_BufferRead(const buf_access_t &access,
@@ -969,7 +1304,7 @@ glslx::ast_expression *glslx::LowerHLSL::Hoist_BufferRead(const buf_access_t &ac
     auto *offset_var = tu_->make<ast_function_variable>(tu_->alloc.allocator);
     offset_var->base_type = tu_->FindOrAddBuiltin(eKeyword::K_uint);
     offset_var->name = tu_->makestr(("__offset" + std::to_string(index)).c_str());
-    offset_var->initial_value = Build_OffsetSum(indices, access.offset);
+    offset_var->initial_value = Build_OffsetSum(indices, access.offset, access.base);
 
     auto *offset_decl = tu_->make<ast_declaration_statement>(tu_->alloc.allocator);
     offset_decl->variables.push_back(offset_var);
@@ -983,7 +1318,8 @@ glslx::ast_expression *glslx::LowerHLSL::Hoist_BufferRead(const buf_access_t &ac
     load_decl->variables.push_back(load_var);
     hoist_->push_back(load_decl);
 
-    Build_Loads(access.var, 0, tu_->make<ast_variable_identifier>(load_var), 0, type, offset_var, *hoist_);
+    Build_Loads(access.var, 0, tu_->make<ast_variable_identifier>(load_var), 0, type, offset_var, *hoist_,
+                access.scalar_layout);
     return tu_->make<ast_variable_identifier>(load_var);
 }
 
@@ -1003,7 +1339,7 @@ bool glslx::LowerHLSL::Try_Lower_Store(ast_expression_statement *statement,
 
     global_vector<access_index_t> indices;
     const buf_access_t access = Find_BufferAccessExpression(assign->operand1, 0, indices);
-    if (access.buf_index == -1) {
+    if (access.buf_index == -1 || (access.buf_index == -2 && !access.deref)) {
         return false;
     }
 
@@ -1039,14 +1375,14 @@ bool glslx::LowerHLSL::Try_Lower_Store(ast_expression_statement *statement,
     auto *offset_var = tu_->make<ast_function_variable>(tu_->alloc.allocator);
     offset_var->base_type = tu_->FindOrAddBuiltin(eKeyword::K_uint);
     offset_var->name = tu_->makestr(("__offset" + std::to_string(index)).c_str());
-    offset_var->initial_value = Build_OffsetSum(indices, access.offset);
+    offset_var->initial_value = Build_OffsetSum(indices, access.offset, access.base);
 
     auto *offset_decl = tu_->make<ast_declaration_statement>(tu_->alloc.allocator);
     offset_decl->variables.push_back(offset_var);
     out_statements.push_back(offset_decl);
 
     ast_expression *temp_ident = tu_->make<ast_variable_identifier>(temp_var);
-    Build_Stores(access.var, 0, temp_ident, 0, var_type, offset_var, out_statements);
+    Build_Stores(access.var, 0, temp_ident, 0, var_type, offset_var, out_statements, access.scalar_layout);
 
     return true;
 }
@@ -1431,7 +1767,11 @@ bool is_scalar_type(const ast_type *type) {
 // All GLSL scalar numeric types, including the 16/64-bit ones; matrix ctors convert them to the
 // matrix element type, unlike the vecN splat path which only covers the core scalars.
 static bool is_struct_constructor(const ast_expression *expr) {
-    return expr->type == eExprType::ConstructorCall && !static_cast<const ast_constructor_call *>(expr)->type->builtin;
+    if (expr->type != eExprType::ConstructorCall) {
+        return false;
+    }
+    const ast_type *t = static_cast<const ast_constructor_call *>(expr)->type;
+    return !t->builtin && !static_cast<const ast_struct *>(t)->buffer_reference;
 }
 
 static ast_array_specifier *Build_StructInit(TrUnit *tu, ast_constructor_call *call) {
@@ -2337,16 +2677,30 @@ glslx::ast_expression *glslx::LowerHLSL::Rewrite_Expression(ast_expression *expr
     case eExprType::FieldOrSwizzle: {
         global_vector<access_index_t> indices;
         const buf_access_t access = Find_BufferAccessExpression(expr, 0, indices);
+        if (access.buf_index == -2 && !access.deref && access.offset == 0 && indices.empty()) {
+            // The node itself is a handle value (a chain or member to load it, or a plain variable).
+            return access.base;
+        }
+        const bool buffer_access = access.buf_index != -1 && (access.buf_index >= 0 || access.deref);
         int array_dims = 0;
         const ast_type *leaf_type =
-            access.buf_index != -1 ? Evaluate_ExpressionResultType(tu_, expr, array_dims) : nullptr;
-        if (access.buf_index != -1 && Is_InlineableLeaf(leaf_type, array_dims)) {
+            buffer_access ? Evaluate_ExpressionResultType(tu_, expr, array_dims) : nullptr;
+        if (buffer_access && leaf_type && Is_ReferenceBlockType(leaf_type) && array_dims == 0) {
+            // Reading a stored handle (or a reference-typed member): its 8-byte slot.
             for (access_index_t &idx : indices) {
                 idx.index = Rewrite_Expression(idx.index);
             }
-            return Build_Load(access.var, Build_OffsetSum(indices, access.offset), leaf_type);
+            return Build_Load(access.var, Build_OffsetSum(indices, access.offset, access.base), leaf_type);
         }
-        if (access.buf_index != -1 && Is_AggregateType(leaf_type, array_dims)) {
+        if (buffer_access && Is_InlineableLeaf(leaf_type, array_dims)) {
+            for (access_index_t &idx : indices) {
+                idx.index = Rewrite_Expression(idx.index);
+            }
+            return Build_Load(access.var, Build_OffsetSum(indices, access.offset, access.base), leaf_type);
+        }
+        if (buffer_access && Is_AggregateType(leaf_type, array_dims)) {
+            assert(!(access.buf_index == -2 && Is_ReferenceBlockType(leaf_type)) &&
+                   "whole referenced block accessed through a handle");
             assert(hoist_ && "aggregate buffer read where statements cannot be hoisted");
             if (hoist_) {
                 return Hoist_BufferRead(access, indices, leaf_type);
@@ -2399,6 +2753,40 @@ glslx::ast_expression *glslx::LowerHLSL::Rewrite_Expression(ast_expression *expr
     }
     case eExprType::ConstructorCall: {
         auto *call = static_cast<ast_constructor_call *>(expr);
+        if (Is_ReferenceBlockType(call->type)) {
+            // Buffer reference construction from a uint/uint64_t/uvec2/another reference.
+            ast_expression *handle = Build_HandleValue(call, nullptr);
+            if (!handle) {
+                if (error_.empty()) {
+                    error_ = "cannot lower this buffer_reference constructor";
+                }
+                return call;
+            }
+            return handle;
+        }
+        if (call->type->builtin && call->parameters.size() == 1) {
+            int arg_dims = 0;
+            const ast_type *arg_type = Evaluate_ExpressionResultType(tu_, call->parameters[0], arg_dims);
+            if (arg_type && arg_dims == 0 && Is_ReferenceBlockType(arg_type)) {
+                // Reference-to-integer/uvec2 conversions of a handle value (EXT_buffer_reference2).
+                const auto *to_kw = static_cast<const ast_builtin *>(call->type);
+                call->parameters[0] = Rewrite_Expression(call->parameters[0]);
+                if (to_kw->type == eKeyword::K_uint64_t) {
+                    return call;
+                }
+                if (to_kw->type == eKeyword::K_uint) {
+                    return call->parameters[0];
+                }
+                if (to_kw->type == eKeyword::K_uvec2) {
+                    // Handles hold view-relative 32-bit offsets, so the high half is always zero.
+                    ast_expression *h = call->parameters[0];
+                    call->parameters.clear();
+                    call->parameters.push_back(h);
+                    call->parameters.push_back(tu_->make<ast_uint_constant>(0u));
+                    return call;
+                }
+            }
+        }
         // HLSL has no scalar-to-vector constructor: `vecN(s)` becomes `vecN(s.xxx..)`. The scalar check
         // must run before the parameter is rewritten, while its type can still be evaluated.
         int splat_size = 0;
@@ -2571,7 +2959,7 @@ glslx::ast_expression *glslx::LowerHLSL::Rewrite_Expression(ast_expression *expr
             int array_dims1 = 0, array_dims2 = 0;
             const ast_type *op1_type = Evaluate_ExpressionResultType(tu_, op->operand1, array_dims1);
             const ast_type *op2_type = Evaluate_ExpressionResultType(tu_, op->operand2, array_dims2);
-            if (op1_type && op2_type && is_matrix_type(op1_type) && get_vector_size(op2_type) > 1) {
+            if (op1_type && op2_type && is_matrix_type(op1_type) > 0 && get_vector_size(op2_type) > 1) {
                 // HLSL's `mul` takes the vector/matrix operands in the opposite order from GLSL's `*`.
                 auto *call = tu_->make<ast_function_call>(tu_->alloc.allocator);
                 call->name = tu_->makestr("mul");
@@ -2613,6 +3001,20 @@ glslx::ast_expression *glslx::LowerHLSL::Rewrite_Expression(ast_expression *expr
         }
         if (ast_expression *r = Rewrite_GlSpecial(ident->variable->name)) {
             return r;
+        }
+        if (ident->variable->type == eVariableType::Field || Is_ReferenceBlockType(ident->variable->base_type)) {
+            // A block-scoped name (anonymous-instance field): a handle member reads its 8-byte slot;
+            // a scalar member becomes a typed Load like subscripted accesses do.
+            global_vector<access_index_t> indices;
+            const buf_access_t access = Find_BufferAccessExpression(expr, 0, indices);
+            if (access.buf_index >= 0) {
+                int leaf_dims = 0;
+                const ast_type *leaf_type = Evaluate_ExpressionResultType(tu_, expr, leaf_dims);
+                if (leaf_type && leaf_dims == 0 &&
+                    (Is_ReferenceBlockType(leaf_type) || Is_InlineableLeaf(leaf_type, 0))) {
+                    return Build_Load(access.var, Build_OffsetSum(indices, access.offset, access.base), leaf_type);
+                }
+            }
         }
         return expr;
     }
@@ -2669,7 +3071,7 @@ glslx::ast_expression *glslx::LowerHLSL::Hoist_Atomic(ast_function_call *call, g
     ast_expression *atomic_call = nullptr;
     global_vector<access_index_t> indices;
     const buf_access_t access = Find_BufferAccessExpression(call->parameters[0], 0, indices);
-    if (access.buf_index != -1) {
+    if (access.buf_index != -1 && (access.buf_index >= 0 || access.deref)) {
         int leaf_dims = 0;
         const ast_type *leaf_type = Evaluate_ExpressionResultType(tu_, call->parameters[0], leaf_dims);
         assert(leaf_type && leaf_dims == 0 && leaf_type->builtin && "atomic buffer target must be a scalar leaf");
@@ -2681,7 +3083,7 @@ glslx::ast_expression *glslx::LowerHLSL::Hoist_Atomic(ast_function_call *call, g
         auto *method_call = tu_->make<ast_method_call>(tu_->alloc.allocator);
         method_call->object = tu_->make<ast_variable_identifier>(access.var);
         method_call->name = tu_->makestr(func_name.c_str());
-        method_call->parameters.push_back(Build_OffsetSum(indices, access.offset));
+        method_call->parameters.push_back(Build_OffsetSum(indices, access.offset, access.base));
 
         for (int j = 1; j < int(call->parameters.size()); ++j) {
             method_call->parameters.push_back(call->parameters[j]);
@@ -3183,10 +3585,111 @@ void glslx::LowerHLSL::Lower_ComputePrologue(TrUnit *tu) {
     }
 }
 
+// Handle variables and function signatures become plain uint offsets after all accesses were
+// rewritten; runs last so type evaluation still sees the reference blocks.
+void glslx::LowerHLSL::Rewrite_HandleStatements(ast_statement *statement) {
+    if (!statement) {
+        return;
+    }
+    switch (statement->type) {
+    case eStatement::Declaration: {
+        auto *decl = static_cast<ast_declaration_statement *>(statement);
+        for (ast_function_variable *v : decl->variables) {
+            if (Is_ReferenceBlockType(v->base_type)) {
+                v->base_type = tu_->FindOrAddBuiltin(eKeyword::K_uint);
+            }
+        }
+    } break;
+    case eStatement::Compound: {
+        auto *compound = static_cast<ast_compound_statement *>(statement);
+        for (ast_statement *st : compound->statements) {
+            Rewrite_HandleStatements(st);
+        }
+    } break;
+    case eStatement::If: {
+        auto *if_stmt = static_cast<ast_if_statement *>(statement);
+        Rewrite_HandleStatements(if_stmt->then_statement);
+        Rewrite_HandleStatements(if_stmt->else_statement);
+    } break;
+    case eStatement::Switch: {
+        auto *switch_stmt = static_cast<ast_switch_statement *>(statement);
+        for (ast_statement *st : switch_stmt->statements) {
+            Rewrite_HandleStatements(st);
+        }
+    } break;
+    case eStatement::While: {
+        auto *while_stmt = static_cast<ast_while_statement *>(statement);
+        Rewrite_HandleStatements(while_stmt->condition);
+        Rewrite_HandleStatements(while_stmt->body);
+    } break;
+    case eStatement::Do: {
+        auto *do_stmt = static_cast<ast_do_statement *>(statement);
+        Rewrite_HandleStatements(do_stmt->body);
+    } break;
+    case eStatement::For: {
+        auto *for_stmt = static_cast<ast_for_statement *>(statement);
+        Rewrite_HandleStatements(for_stmt->init);
+        Rewrite_HandleStatements(for_stmt->body);
+    } break;
+    default:
+        break;
+    }
+}
+
+void glslx::LowerHLSL::Rewrite_HandleDeclarations(TrUnit *tu) {
+    for (ast_function *f : tu->functions) {
+        if (Is_ReferenceBlockType(f->return_type)) {
+            f->return_type = tu->FindOrAddBuiltin(eKeyword::K_uint);
+        }
+        for (ast_function_parameter *p : f->parameters) {
+            if (Is_ReferenceBlockType(p->base_type)) {
+                p->base_type = tu->FindOrAddBuiltin(eKeyword::K_uint);
+            }
+        }
+        for (ast_statement *statement : f->statements) {
+            Rewrite_HandleStatements(statement);
+        }
+    }
+    for (ast_global_variable *g : tu->globals) {
+        if (Is_ReferenceBlockType(g->base_type)) {
+            g->base_type = tu->FindOrAddBuiltin(eKeyword::K_uint);
+        }
+    }
+    for (const ast_struct *s : tu->structures) {
+        for (ast_variable *field : const_cast<ast_struct *>(s)->fields) {
+            if (Is_ReferenceBlockType(field->base_type)) {
+                field->base_type = tu->FindOrAddBuiltin(eKeyword::K_uint);
+            }
+        }
+    }
+    // Printed HLSL blocks (uniform/push_constant) need the handle fields as uint; storage buffers
+    // stay untouched (ByteAddressBuffer slot layout keeps the 8-byte handles).
+    for (const ast_interface_block *block : tu->interface_blocks) {
+        if (block->storage == eStorage::Buffer || block->buffer_reference) {
+            continue;
+        }
+        for (ast_variable *field : const_cast<ast_interface_block *>(block)->fields) {
+            if (Is_ReferenceBlockType(field->base_type)) {
+                field->base_type = tu->FindOrAddBuiltin(eKeyword::K_uint);
+            }
+        }
+    }
+}
+
 void glslx::LowerHLSL::Apply(TrUnit *tu) {
     tu_ = tu;
     bufs_ = Collect_ByteaddressBuffers(tu);
+    heap_var_ = nullptr;
+    for (const ast_interface_block *block : tu->interface_blocks) {
+        if (block->buffer_reference) {
+            heap_var_ = tu->make<ast_function_variable>(tu->alloc.allocator);
+            heap_var_->base_type = tu->FindOrAddBuiltin(eKeyword::K_uint);
+            heap_var_->name = tu->makestr("GLSLX_Heap");
+            break;
+        }
+    }
     temp_index_ = 0;
+    heap_used_ = false;
     pending_renames_.clear();
     pending_sampler_calls_.clear();
     shared_coords_.clear();
@@ -3257,6 +3760,23 @@ void glslx::LowerHLSL::Apply(TrUnit *tu) {
         }
     }
     pending_renames_.clear();
+    if (heap_used_) {
+        // One RWByteAddressBuffer view of the whole device heap, at a reserved slot (u31, space0);
+        // the application binds it and pushes heap-view-relative addresses (see lowering notes).
+        auto *heap_block = tu->make<ast_interface_block>(tu->alloc.allocator);
+        heap_block->name = tu->makestr("GLSLX_Heap");
+        heap_block->storage = eStorage::Buffer;
+        auto *binding = tu->make<ast_layout_qualifier>();
+        binding->name = tu->makestr("binding");
+        binding->initial_value = tu->make<ast_int_constant>(31);
+        heap_block->layout_qualifiers.push_back(binding);
+        auto *set = tu->make<ast_layout_qualifier>();
+        set->name = tu->makestr("set");
+        set->initial_value = tu->make<ast_int_constant>(0);
+        heap_block->layout_qualifiers.push_back(set);
+        tu->interface_blocks.push_back(heap_block);
+    }
+    Rewrite_HandleDeclarations(tu);
     if (tu->type == eTrUnitType::Compute) {
         Lower_ComputePrologue(tu);
     }

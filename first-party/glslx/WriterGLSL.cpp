@@ -1,5 +1,6 @@
 #include "WriterGLSL.h"
 
+#include <cstring>
 #include <ostream>
 
 void glslx::WriterGLSL::Write_Expression(const ast_expression *expression, const assoc_t parent,
@@ -1013,6 +1014,10 @@ void glslx::WriterGLSL::Write_InterfaceBlock(const ast_interface_block *block, s
         out_stream << ";\n";
         return;
     }
+    if (block->buffer_reference && block->fields.empty()) {
+        out_stream << block->name << ";\n";
+        return;
+    }
     out_stream << block->name << " {\n";
     ++nest_level_;
     for (int i = 0; i < int(block->fields.size()); ++i) {
@@ -1022,8 +1027,10 @@ void glslx::WriterGLSL::Write_InterfaceBlock(const ast_interface_block *block, s
     }
     --nest_level_;
     out_stream << "}";
+    // buffer_reference blocks declare pure handle types; GLSL forbids instances, so their variables
+    // must print as separate declarations, never glued to the block.
     bool first = true;
-    for (int i = 0; i < int(tu_->globals.size()); ++i) {
+    for (int i = 0; i < int(tu_->globals.size()) && !block->buffer_reference; ++i) {
         if (tu_->globals[i]->base_type == block) {
             if (first) {
                 out_stream << " " << tu_->globals[i]->name;

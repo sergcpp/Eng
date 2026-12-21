@@ -126,6 +126,37 @@ void test_parser() {
         WriterGLSL().Write(tr_unit.get(), ss);
         require(ss.str() == expected);
     }
+    { // buffer_reference blocks (GL_EXT_buffer_reference)
+        static const char source[] = "layout(buffer_reference) buffer Link;\n"
+                                     "layout(buffer_reference, std430, buffer_reference_align = 8) buffer Link {\n"
+                                     "    uint x;\n"
+                                     "    Link next;\n"
+                                     "};\n"
+                                     "layout(buffer_reference, buffer_reference_align = 4, scalar) buffer ProbeRef {\n"
+                                     "    uint probe_data[];\n"
+                                     "};\n"
+                                     "layout(std430) buffer RootBlock {\n"
+                                     "    Link root;\n"
+                                     "};\n"
+                                     "Link g_link;\n"
+                                     "void main() {\n"
+                                     "    ProbeRef probe = ProbeRef(64u);\n"
+                                     "    Link l = g_link;\n"
+                                     "    l = l.next.next;\n"
+                                     "    probe.probe_data[0] = l.x;\n"
+                                     "}\n";
+
+        auto parser = std::make_unique<Parser>(source, "buffer_reference.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require_fatal(tr_unit != nullptr);
+
+        tr_unit = test_clone(tr_unit.get());
+        tr_unit = test_serialize(tr_unit.get());
+
+        std::stringstream ss;
+        WriterGLSL().Write(tr_unit.get(), ss);
+        require(ss.str() == source);
+    }
     { // constants
         static const char source[] = "const float test = 1;\n"
                                      "const float test_neg = -1;\n"

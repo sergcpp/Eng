@@ -248,6 +248,7 @@ int Compare(const ast_builtin *lhs, const ast_builtin *rhs);
 
 struct ast_struct : ast_type {
     char *name = nullptr;
+    bool buffer_reference = false; // GL_EXT_buffer_reference block type (handles), set only for instance-less blocks
     local_vector<ast_variable *> fields;
 
     explicit ast_struct(MultiPoolAllocator<char> &_alloc) noexcept : ast_type(false), fields(_alloc) {}

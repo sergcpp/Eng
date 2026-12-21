@@ -240,11 +240,15 @@ glslx::ast_variable *glslx::Clone::Clone_Variable(const ast_variable *in) {
     if (in->base_type->builtin) {
         ret->base_type = dst_->FindBuiltin(static_cast<const ast_builtin *>(in->base_type)->type);
     } else {
-        ast_struct **type = dst_->structures_by_name.Find(static_cast<const ast_struct *>(in->base_type)->name);
-        if (type) {
-            ret->base_type = *type;
+        // Interface-block types resolve by identity: forward and complete definitions of a reference
+        // block are distinct objects and fields may refer to either.
+        auto *block = interface_blocks_.Find(static_cast<const ast_interface_block *>(in->base_type));
+        if (block) {
+            ret->base_type = *block;
         } else {
-            ret->base_type = *interface_blocks_.Find(static_cast<const ast_interface_block *>(in->base_type));
+            ast_struct **type = dst_->structures_by_name.Find(static_cast<const ast_struct *>(in->base_type)->name);
+            assert(type);
+            ret->base_type = *type;
         }
     }
     for (const ast_constant_expression *expr : in->array_sizes) {
@@ -267,6 +271,8 @@ glslx::ast_function_parameter *glslx::Clone::Clone_FunctionParameter(const ast_f
     }
     if (in->base_type->builtin) {
         ret->base_type = dst_->FindBuiltin(static_cast<const ast_builtin *>(in->base_type)->type);
+    } else if (auto *block = interface_blocks_.Find(static_cast<const ast_interface_block *>(in->base_type))) {
+        ret->base_type = *block;
     } else {
         ret->base_type = dst_->structures_by_name[static_cast<const ast_struct *>(in->base_type)->name];
     }
@@ -289,6 +295,8 @@ glslx::ast_function_variable *glslx::Clone::Clone_FunctionVariable(const ast_fun
     ret->name = *dst_->str.Find(in->name);
     if (in->base_type->builtin) {
         ret->base_type = dst_->FindBuiltin(static_cast<const ast_builtin *>(in->base_type)->type);
+    } else if (auto *block = interface_blocks_.Find(static_cast<const ast_interface_block *>(in->base_type))) {
+        ret->base_type = *block;
     } else {
         ret->base_type = dst_->structures_by_name[static_cast<const ast_struct *>(in->base_type)->name];
     }
@@ -314,11 +322,13 @@ glslx::ast_global_variable *glslx::Clone::Clone_GlobalVariable(const ast_global_
     if (in->base_type->builtin) {
         ret->base_type = dst_->FindBuiltin(static_cast<const ast_builtin *>(in->base_type)->type);
     } else {
-        ast_struct **type = dst_->structures_by_name.Find(static_cast<const ast_struct *>(in->base_type)->name);
-        if (type) {
-            ret->base_type = *type;
+        auto *block = interface_blocks_.Find(static_cast<const ast_interface_block *>(in->base_type));
+        if (block) {
+            ret->base_type = *block;
         } else {
-            ret->base_type = interface_blocks_[static_cast<const ast_interface_block *>(in->base_type)];
+            ast_struct **type = dst_->structures_by_name.Find(static_cast<const ast_struct *>(in->base_type)->name);
+            assert(type);
+            ret->base_type = *type;
         }
     }
     for (const ast_constant_expression *expr : in->array_sizes) {
@@ -361,6 +371,7 @@ glslx::ast_interface_block *glslx::Clone::Clone_InterfaceBlock(const ast_interfa
     }
     ret->storage = in->storage;
     ret->memory_flags = in->memory_flags;
+    ret->buffer_reference = in->buffer_reference;
     for (const ast_layout_qualifier *lq : in->layout_qualifiers) {
         ret->layout_qualifiers.push_back(Clone_LayoutQualifier(lq));
     }
@@ -518,6 +529,8 @@ glslx::ast_function *glslx::Clone::Clone_Function(const ast_function *in) {
     ret->attributes = in->attributes;
     if (in->return_type->builtin) {
         ret->return_type = dst_->FindBuiltin(static_cast<const ast_builtin *>(in->return_type)->type);
+    } else if (auto *block = interface_blocks_.Find(static_cast<const ast_interface_block *>(in->return_type))) {
+        ret->return_type = *block;
     } else {
         ret->return_type = dst_->structures_by_name[static_cast<const ast_struct *>(in->return_type)->name];
     }
@@ -560,13 +573,39 @@ std::unique_ptr<glslx::TrUnit> glslx::Clone::CloneAST(const TrUnit *tu) {
     for (const ast_default_precision *precision : tu->default_precision) {
         dst_->default_precision.push_back(Clone_DefaultPrecision(precision));
     }
+    for (const ast_interface_block *block : tu->interface_blocks) {
+        // Blocks must exist in the maps before structures or block fields clone: a struct field can
+        // have a buffer_reference block type and a reference block field can have a block type.
+        ast_interface_block *ret = dst_->make<ast_interface_block>(dst_->alloc.allocator);
+        if (block->name) {
+            ret->name = *dst_->str.Find(block->name);
+        }
+        ret->storage = block->storage;
+        ret->memory_flags = block->memory_flags;
+        ret->buffer_reference = block->buffer_reference;
+        for (const ast_layout_qualifier *lq : block->layout_qualifiers) {
+            ret->layout_qualifiers.push_back(Clone_LayoutQualifier(lq));
+        }
+        dst_->interface_blocks.push_back(ret);
+        interface_blocks_.Insert(block, ret);
+        if (block->name) {
+            if (auto *slot = dst_->structures_by_name.Find(block->name)) {
+                *slot = ret; // mirrors the parser's forward/complete replacement
+            } else {
+                dst_->structures_by_name.Insert(block->name, ret);
+            }
+        }
+    }
     for (const ast_struct *structure : tu->structures) {
         dst_->structures.push_back(Clone_Structure(structure));
         dst_->structures_by_name.Insert(dst_->structures.back()->name, dst_->structures.back());
     }
     for (const ast_interface_block *block : tu->interface_blocks) {
-        dst_->interface_blocks.push_back(Clone_InterfaceBlock(block));
-        interface_blocks_.Insert(block, dst_->interface_blocks.back());
+        ast_interface_block *ret = *interface_blocks_.Find(block);
+        for (const ast_variable *f : block->fields) {
+            ret->fields.push_back(Clone_Variable(f));
+            variables_.Insert(f, ret->fields.back());
+        }
     }
     for (const ast_global_variable *var : tu->globals) {
         dst_->globals.push_back(Clone_GlobalVariable(var));

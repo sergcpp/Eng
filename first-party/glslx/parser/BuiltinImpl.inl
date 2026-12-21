@@ -153,9 +153,9 @@ bvec2 notEqual(bvec2 x, bvec2 y) { return bvec2(x[0] != y[0], x[1] != y[1]); }
 bvec3 notEqual(bvec3 x, bvec3 y) { return bvec3(x[0] != y[0], x[1] != y[1], x[2] != y[2]); }
 bvec4 notEqual(bvec4 x, bvec4 y) { return bvec4(x[0] != y[0], x[1] != y[1], x[2] != y[2], x[3] != y[3]); }
 
-bool all(bvec2 x) { return x[0] || x[1]; }
-bool all(bvec3 x) { return x[0] || x[1] || x[2]; }
-bool all(bvec4 x) { return x[0] || x[1] || x[2] || x[3]; }
+bool any(bvec2 x) { return x[0] || x[1]; }
+bool any(bvec3 x) { return x[0] || x[1] || x[2]; }
+bool any(bvec4 x) { return x[0] || x[1] || x[2] || x[3]; }
 
 bool all(bvec2 x) { return x[0] && x[1]; }
 bool all(bvec3 x) { return x[0] && x[1] && x[2]; }

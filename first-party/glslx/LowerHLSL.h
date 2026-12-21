@@ -10,11 +10,12 @@ struct byteaddress_buf_t {
     const char *name;
 };
 
-int Calc_TypeAlignment(const ast_type *type);
-int Calc_TypeSize(const ast_type *type);
-int Calc_ArrayStride(const ast_type *type);
-int Calc_FieldOffset(const ast_type *type, const char *field_name);
-int Calc_VariableSize(const ast_variable *v, int array_dim = 0);
+int Calc_TypeAlignment(const ast_type *type, bool scalar_layout = false);
+int Calc_TypeSize(const ast_type *type, bool scalar_layout = false);
+int Calc_ArrayStride(const ast_type *type, bool scalar_layout = false);
+int Calc_FieldOffset(const ast_type *type, const char *field_name, bool scalar_layout = false);
+int Calc_VariableSize(const ast_variable *v, int array_dim = 0, bool scalar_layout = false);
+int Calc_BlockContentStride(const ast_struct *block, bool scalar_layout);
 
 global_vector<byteaddress_buf_t> Collect_ByteaddressBuffers(const TrUnit *tu);
 
@@ -41,6 +42,9 @@ class LowerHLSL {
         int buf_index = -1;
         int offset = -1;
         ast_variable *var = nullptr;
+        ast_expression *base = nullptr; // handle value expr for buffer_reference derefs (else null)
+        bool deref = false;             // a field or block-stride term was consumed through a handle
+        bool scalar_layout = false;     // layout mode of the accessed block (buffer_reference blocks)
     };
 
     struct shared_coord_t {
@@ -48,23 +52,40 @@ class LowerHLSL {
         ast_expression *coord = nullptr;
     };
     global_vector<shared_coord_t> shared_coords_;
+    // Synthetic whole-device-heap view (GLSLX_Heap) every buffer_reference access goes through;
+    // created by Apply when the shader uses any reference type.
+    ast_variable *heap_var_ = nullptr;
+    bool heap_used_ = false;
     std::string error_;
+
+    const ast_interface_block *CompleteRefBlock(const ast_interface_block *block);
+    ast_expression *Build_HandleValue(ast_expression *expression, const ast_interface_block **out_block);
+    bool Is_HandleValueNode(const ast_expression *expression);
+    bool HandleChainTerminus(const ast_expression *expression);
 
     buf_access_t Find_BufferAccessExpression(const ast_expression *expression, int offset,
                                              global_vector<access_index_t> &out_indices);
+    buf_access_t Find_BufferAccessExpression(const ast_expression *expression, int offset,
+                                             global_vector<access_index_t> &out_indices, bool scalar_mode,
+                                             bool deref_term, bool probe);
 
-    ast_expression *Build_OffsetSum(const global_vector<access_index_t> &indices, int final_offset);
+    ast_expression *Build_OffsetSum(const global_vector<access_index_t> &indices, int final_offset,
+                                    ast_expression *base = nullptr);
     ast_expression *Build_Load(ast_variable *buf_var, ast_expression *offset_expr, const ast_type *leaf_type);
 
     int Build_Stores(ast_variable *buf_var, int offset, ast_expression *value, int array_dim, const ast_type *t,
-                     ast_variable *offset_var, global_vector<ast_statement *> &out_statements);
+                     ast_variable *offset_var, global_vector<ast_statement *> &out_statements,
+                     bool scalar_layout = false);
     int Build_Stores(ast_variable *buf_var, int offset, ast_expression *value, int array_dim, const ast_variable *v,
-                     ast_variable *offset_var, global_vector<ast_statement *> &out_statements);
+                     ast_variable *offset_var, global_vector<ast_statement *> &out_statements,
+                     bool scalar_layout = false);
 
     int Build_Loads(ast_variable *buf_var, int offset, ast_expression *target, int array_dim, const ast_type *t,
-                    ast_variable *offset_var, global_vector<ast_statement *> &out_statements);
+                    ast_variable *offset_var, global_vector<ast_statement *> &out_statements,
+                    bool scalar_layout = false);
     int Build_Loads(ast_variable *buf_var, int offset, ast_expression *target, int array_dim, const ast_variable *v,
-                    ast_variable *offset_var, global_vector<ast_statement *> &out_statements);
+                    ast_variable *offset_var, global_vector<ast_statement *> &out_statements,
+                    bool scalar_layout = false);
     ast_expression *Hoist_BufferRead(const buf_access_t &access, global_vector<access_index_t> &indices,
                                      const ast_type *type);
     ast_expression *Rewrite_Hoisting(ast_expression *expr, global_vector<ast_statement *> &pre);
@@ -99,6 +120,8 @@ class LowerHLSL {
     void Lower_StatementList(local_vector<ast_statement *> &statements);
     void Lower_Slot(ast_statement *&slot);
     void Lower_ComputePrologue(TrUnit *tu);
+    void Rewrite_HandleDeclarations(TrUnit *tu);
+    void Rewrite_HandleStatements(ast_statement *statement);
 
   public:
     void Apply(TrUnit *tu);

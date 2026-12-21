@@ -4,7 +4,7 @@
 #include <ostream>
 
 namespace glslx {
-static const int32_t FormatVersion = 2;
+static const int32_t FormatVersion = 3;
 
 static const int32_t Block_Version = 0;
 static const int32_t Block_Strings = 1;
@@ -799,6 +799,7 @@ void glslx::Serialize::Serialize_Structure(const ast_struct *structure, std::ost
         Serialize_Variable(structure->fields[i], out);
         variable_index_.Insert(structure->fields[i], variable_index_.size());
     }
+    out.write((const char *)&structure->buffer_reference, sizeof(bool));
 }
 
 glslx::ast_struct *glslx::Serialize::Deserialize_Structure(std::istream &in) {
@@ -814,6 +815,7 @@ glslx::ast_struct *glslx::Serialize::Deserialize_Structure(std::istream &in) {
         ret->fields.push_back(Deserialize_Variable(in));
         variables_.push_back(ret->fields.back());
     }
+    in.read((char *)&ret->buffer_reference, sizeof(bool));
     return ret;
 }
 
@@ -849,6 +851,7 @@ glslx::ast_interface_block *glslx::Serialize::Deserialize_InterfaceBlock(std::is
         ret->fields.push_back(Deserialize_Variable(in));
         variables_.push_back(ret->fields.back());
     }
+    in.read((char *)&ret->buffer_reference, sizeof(bool));
     return ret;
 }
 
@@ -1012,8 +1015,8 @@ void glslx::Serialize::SerializeAST(const TrUnit *tu, std::ostream &out) {
         const int32_t temp_block_size = 0;
         out.write((char *)&temp_block_size, sizeof(int32_t));
         for (const ast_interface_block *block : tu->interface_blocks) {
-            Serialize_InterfaceBlock(block, out);
             type_index_.Insert(block, int32_t(type_index_.size()));
+            Serialize_InterfaceBlock(block, out);
         }
         const std::streampos inter_blocks_end_pos = out.tellp();
         out.seekp(block_size_pos, std::ios::beg);

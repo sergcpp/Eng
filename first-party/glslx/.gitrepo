@@ -6,7 +6,7 @@
 [subrepo]
 	remote = glslx
 	branch = master
-	commit = 58f182a2e6c11b41e47c0f3aaa741e760dcaaf2c
-	parent = 87f867293c2f2e1f483a83bea1089918365e8e95
+	commit = 190679420e4211ec95e3709f5c061416f97d721a
+	parent = 474d04202e7dd5b73a023d945bf4b1e8e69042ad
 	method = merge
 	cmdver = 0.4.9

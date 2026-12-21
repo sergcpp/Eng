@@ -197,6 +197,9 @@ int glslx::Compare(const ast_interface_block *lhs, const ast_interface_block *rh
     if (lhs->storage != rhs->storage) {
         return lhs->storage < rhs->storage ? -1 : +1;
     }
+    if (lhs->buffer_reference != rhs->buffer_reference) {
+        return lhs->buffer_reference < rhs->buffer_reference ? -1 : +1;
+    }
     if (lhs->memory_flags != rhs->memory_flags) {
         return lhs->memory_flags < rhs->memory_flags ? -1 : +1;
     }

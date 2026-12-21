@@ -1327,6 +1327,10 @@ void glslx::WriterHLSL::Write(const TrUnit *tu, std::ostream &out_stream) {
     for (int i = 0; i < int(tu->interface_blocks.size()); ++i) {
         const ast_interface_block *block = tu->interface_blocks[i];
 
+        if (block->buffer_reference) {
+            continue; // GL_EXT_buffer_reference blocks are pure handle types; lowering erases the uses.
+        }
+
         bool skip = false;
         for (int j = 0; j < int(block->layout_qualifiers.size()); ++j) {
             int assign_index = -1;

@@ -290,7 +290,26 @@ void glslx::Prune_Unreachable(TrUnit *tu) {
             it = tu->structures.erase(it);
         }
     }
-    assert(tu->structures.size() == tu->structures_by_name.size());
+    // structures_by_name also holds (re-)registered interface block names; forward + complete
+    // definitions of a reference type share one map entry.
+    size_t block_name_count = 0;
+    for (size_t i = 0; i < tu->interface_blocks.size(); ++i) {
+        const char *name = tu->interface_blocks[i]->name;
+        if (!name) {
+            continue;
+        }
+        bool first = true;
+        for (size_t j = 0; j < i; ++j) {
+            if (tu->interface_blocks[j]->name && strcmp(tu->interface_blocks[j]->name, name) == 0) {
+                first = false;
+                break;
+            }
+        }
+        if (first) {
+            ++block_name_count;
+        }
+    }
+    assert(tu->structures.size() + block_name_count == tu->structures_by_name.size());
 
     // changes the order, but we don't care
     for (size_t i = 0; i < tu->alloc.allocations.size();) {
