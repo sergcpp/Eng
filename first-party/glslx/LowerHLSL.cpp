@@ -490,7 +490,7 @@ global_vector<byteaddress_buf_t> Collect_ByteaddressBuffers(const TrUnit *tu) {
         if (block->fields.size() == 1) {
             name = block->fields[0]->name;
         }
-        ret.push_back({name});
+        ret.push_back({name, block});
     }
     return ret;
 }
@@ -598,12 +598,11 @@ glslx::ast_expression *glslx::LowerHLSL::Build_HandleValue(ast_expression *expre
         // buffer; a local/param/global handle variable is used as-is. Checked against the buffer
         // names directly (calling Find back would recurse through this leaf rule).
         const auto *ident = static_cast<const ast_variable_identifier *>(expression);
-        auto it = std::find_if(bufs_.begin(), bufs_.end(), [ident](const byteaddress_buf_t &buf) {
-            return strcmp(ident->variable->name, buf.name) == 0;
-        });
-        if (it != bufs_.end()) {
+        const int buf_index = Find_BufferAnchorIndex(ident->variable);
+        if (buf_index != -1) {
             global_vector<access_index_t> empty;
-            return Build_Load(ident->variable, Build_OffsetSum(empty, 0), ident->variable->base_type);
+            return Build_Load(Buffer_EmitVar(buf_index, ident->variable), Build_OffsetSum(empty, 0),
+                              ident->variable->base_type);
         }
         return expression;
     }
@@ -771,9 +770,7 @@ glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, 
     bool handle_leaf = !probe && Is_HandleValueNode(expression);
     if (handle_leaf && expression->type == eExprType::VariableIdentifier) {
         const auto *var = static_cast<const ast_variable_identifier *>(expression);
-        handle_leaf = !std::any_of(bufs_.begin(), bufs_.end(), [var](const byteaddress_buf_t &buf) {
-            return strcmp(var->variable->name, buf.name) == 0;
-        });
+        handle_leaf = Find_BufferAnchorIndex(var->variable) == -1;
     }
     if (handle_leaf) {
         // A handle value (variable, constructor, call, ternary, struct member, selection chain):
@@ -791,13 +788,11 @@ glslx::LowerHLSL::Find_BufferAccessExpression(const ast_expression *expression, 
 
     if (expression->type == eExprType::VariableIdentifier) {
         const auto *var = static_cast<const ast_variable_identifier *>(expression);
-        auto it = std::find_if(bufs_.begin(), bufs_.end(), [var](const byteaddress_buf_t &buf) {
-            return strcmp(var->variable->name, buf.name) == 0;
-        });
-        if (it == bufs_.end()) {
+        const int buf_index = Find_BufferAnchorIndex(var->variable);
+        if (buf_index == -1) {
             return {};
         }
-        return {int(std::distance(bufs_.begin(), it)), offset, var->variable};
+        return {buf_index, offset, Buffer_EmitVar(buf_index, var->variable)};
     } else if (expression->type == eExprType::ArraySubscript) {
         auto *subscript = static_cast<ast_array_subscript *>(const_cast<ast_expression *>(expression));
         int array_dims = 0;
@@ -989,6 +984,7 @@ glslx::ast_expression *glslx::LowerHLSL::Build_Load(ast_variable *buf_var, ast_e
         wrap_asfloat = true;
         break;
     default:
+        error_ = std::string("cannot lower buffer access of type '") + g_keywords[int(type->type)].name + "' to HLSL";
         assert(false);
         return nullptr;
     }
@@ -3679,6 +3675,26 @@ void glslx::LowerHLSL::Rewrite_HandleDeclarations(TrUnit *tu) {
 void glslx::LowerHLSL::Apply(TrUnit *tu) {
     tu_ = tu;
     bufs_ = Collect_ByteaddressBuffers(tu);
+    buf_anchors_.clear();
+    for (int i = 0; i < int(bufs_.size()); ++i) {
+        byteaddress_buf_t &buf = bufs_[i];
+        auto *emit_var = tu->make<ast_function_variable>(tu->alloc.allocator);
+        emit_var->name = tu->makestr(buf.name);
+        ast_type *emit_type = const_cast<ast_interface_block *>(buf.block);
+        if (buf.block->fields.size() == 1) {
+            emit_type = buf.block->fields[0]->base_type;
+        }
+        emit_var->base_type = emit_type;
+        buf.var = emit_var;
+        for (const ast_variable *field : buf.block->fields) {
+            buf_anchors_.push_back({field, i});
+        }
+        for (const ast_global_variable *g : tu->globals) {
+            if (g->base_type == buf.block && g->array_sizes.empty()) { // a named instance
+                buf_anchors_.push_back({g, i});
+            }
+        }
+    }
     heap_var_ = nullptr;
     for (const ast_interface_block *block : tu->interface_blocks) {
         if (block->buffer_reference) {
@@ -3779,5 +3795,22 @@ void glslx::LowerHLSL::Apply(TrUnit *tu) {
     Rewrite_HandleDeclarations(tu);
     if (tu->type == eTrUnitType::Compute) {
         Lower_ComputePrologue(tu);
+    }
+    // Named block instances of lowered buffer blocks are gone as HLSL entities.
+    for (int i = 0; i < int(tu->globals.size()); ++i) {
+        if (Find_BufferAnchorIndex(tu->globals[i]) != -1) {
+            tu->globals.erase(tu->globals.begin() + i--);
+        }
+    }
+    // Anything still typed as an interface block was never rewritten to a buffer/resource view:
+    // the writer would emit an invalid HLSL declaration for it (e.g. named SSBO instances).
+    for (const ast_global_variable *g : tu->globals) {
+        for (const ast_interface_block *block : tu->interface_blocks) {
+            if (g->base_type == block) {
+                error_ = std::string("failed to lower interface block instance '") +
+                         (g->name ? g->name : "<unnamed>") + "'";
+                break;
+            }
+        }
     }
 }

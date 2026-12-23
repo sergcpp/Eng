@@ -110,6 +110,9 @@ struct location_t {
         ++pos;
         col = 1;
     }
+    [[nodiscard]] bool same_position(const location_t &other) const {
+        return pos == other.pos && line == other.line && col == other.col;
+    }
 };
 
 struct keyword_info_t {
@@ -130,8 +133,15 @@ extern const operator_info_t g_operators[];
 class Lexer {
     std::string_view source_;
     location_t loc_;
+    location_t tok_loc_;
+    location_t error_loc_;
     token_t temp_tok_;
     const char *error_ = nullptr;
+
+    void set_error(const char *msg) {
+        error_ = msg;
+        error_loc_ = tok_loc_;
+    }
 
     void ReadNumeric(bool octal, bool hex, std::string &out_digits);
 
@@ -146,6 +156,8 @@ class Lexer {
     [[nodiscard]] size_t line() const { return loc_.line; }
     [[nodiscard]] std::string_view file() const { return loc_.file; }
     [[nodiscard]] size_t column() const { return loc_.col; }
+    [[nodiscard]] location_t token_location() const { return tok_loc_; }
+    [[nodiscard]] location_t error_location() const { return error_loc_; }
 
     void set_location(const location_t &loc) { loc_ = loc; }
 
@@ -161,8 +173,10 @@ class Lexer {
     }
     const token_t &Peek() {
         const location_t loc_before = loc_;
+        const location_t tok_loc_before = tok_loc_;
         Read(temp_tok_, true);
         loc_ = loc_before;
+        tok_loc_ = tok_loc_before;
         return temp_tok_;
     }
 

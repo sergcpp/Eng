@@ -3613,6 +3613,46 @@ void test_hlsl_writer() {
         require(!Write_HLSL_Diagnostic(source, "subgroup_unmapped.glsl", error));
         require(error.find("subgroupBarrier") != std::string::npos);
     }
+    { // named interface block instances lower through the block's buffer resource
+        static const char source[] = "layout(set = 0, binding = 0, std430) buffer B { int data; } inst;\n"
+                                     "void main() {\n"
+                                     "    inst.data = 3;\n"
+                                     "}\n";
+        std::string output = Write_HLSL_Text(source, "named_block_instance.glsl");
+        require(output.find("data.Store(") != std::string::npos);
+        require(output.find("static B inst") == std::string::npos);
+    }
+    { // multi-field named instance: accesses fold offsets into the block-named buffer
+        static const char source[] = "layout(set = 0, binding = 0, std430) buffer BLK { int x; int y; } ins;\n"
+                                     "void main() {\n"
+                                     "    ins.y = 5;\n"
+                                     "}\n";
+        std::string output = Write_HLSL_Text(source, "named_instance_multifield.glsl");
+        require(output.find("RWByteAddressBuffer BLK : register(u0, space0);") != std::string::npos);
+        require(output.find("BLK.Store(") != std::string::npos);
+        require(output.find("static BLK ins") == std::string::npos);
+        require(output.find("ins.y") == std::string::npos);
+    }
+    { // multi-field instance-less blocks: bare member accesses fold into the block-named buffer
+        static const char source[] = "layout(set = 0, binding = 0, std430) buffer BLK { int x; int y; };\n"
+                                     "void main() {\n"
+                                     "    x = 1;\n"
+                                     "    y = 2;\n"
+                                     "}\n";
+        std::string output = Write_HLSL_Text(source, "instanceless_multifield.glsl");
+        require(output.find("BLK.Store(") != std::string::npos);
+        require(output.find("x = 1;") == std::string::npos);
+        require(output.find("y = 2;") == std::string::npos);
+    }
+    { // arrays of block instances are not representable: fail loudly
+        static const char source[] = "layout(set = 0, binding = 0, std430) buffer B { int data; } insts[2];\n"
+                                     "void main() {\n"
+                                     "    insts[1].data = 3;\n"
+                                     "}\n";
+        std::string error;
+        require(!Write_HLSL_Diagnostic(source, "block_instance_array.glsl", error));
+        require(error.find("failed to lower interface block instance 'insts'") != std::string::npos);
+    }
     { // struct constructors become brace lists (HLSL `(S)(a, b)` is a cast of a comma expression)
         static const char source[] = "struct S_t { vec3 c; float a; };\n"
                                      "struct O_t { S_t s; float z; };\n"

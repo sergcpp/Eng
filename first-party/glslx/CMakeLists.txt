@@ -29,8 +29,6 @@ set(SOURCE_FILES AlignedAlloc.h
                  HashSet32.h
                  KeywordsHLSL.inl
                  MemBuf.h
-                 Preprocessor.h
-                 Preprocessor.cpp
                  Prune.h
                  Prune.cpp
                  ScopeExit.h
@@ -61,6 +59,15 @@ set(PARSER_SOURCE_FILES parser/AST.h
                         parser/Utils.h
                         parser/Utils.cpp)
 
+set(PREPROCESSOR_SOURCE_FILES preprocessor/Preprocessor.h
+                              preprocessor/Preprocessor.cpp
+                              preprocessor/PPExpr.h
+                              preprocessor/PPExpr.cpp
+                              preprocessor/PPLexer.h
+                              preprocessor/PPLexer.cpp
+                              preprocessor/PPMacro.h
+                              preprocessor/PPMacro.cpp)
+
 if(MSVC)
     list(APPEND SOURCE_FILES _CustomTypes.natvis)
 endif(MSVC)
@@ -70,6 +77,9 @@ source_group("src" FILES ${SOURCE_FILES})
 
 list(APPEND LIB_SOURCE_FILES ${PARSER_SOURCE_FILES})
 source_group("src/parser" FILES ${PARSER_SOURCE_FILES})
+
+list(APPEND LIB_SOURCE_FILES ${PREPROCESSOR_SOURCE_FILES})
+source_group("src/preprocessor" FILES ${PREPROCESSOR_SOURCE_FILES})
 
 add_library(glslx_lib STATIC ${LIB_SOURCE_FILES})
 

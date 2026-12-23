@@ -79,6 +79,11 @@ glslx::Parser::Parser(std::string_view source, const char *file_name)
     : lexer_(allocator_), source_(source), tok_(allocator_), file_name_(file_name) {}
 
 std::unique_ptr<glslx::TrUnit> glslx::Parser::Parse(const eTrUnitType type) {
+    error_ = nullptr;
+    warnings_.clear();
+    errors_.clear();
+    error_locs_.clear();
+    cap_warned_ = false;
     ast_ = std::make_unique<TrUnit>(type);
 
     if (!InitSpecialGlobals(type)) {
@@ -112,6 +117,9 @@ std::unique_ptr<glslx::TrUnit> glslx::Parser::Parse(const eTrUnitType type) {
     }
 
     if (!ParseSource(source_)) {
+        return nullptr;
+    }
+    if (error_) { // diagnostics were recovered from: the AST is not trustworthy
         return nullptr;
     }
 
@@ -213,9 +221,10 @@ bool glslx::Parser::ParseSource(std::string_view source) {
     lexer_ = Lexer{allocator_, source};
     while (true) {
         lexer_.Read(tok_, true);
+        tok_loc_ = lexer_.token_location();
 
         if (lexer_.error()) {
-            fatal("%s", lexer_.error());
+            fatal_at(lexer_.error_location(), "%s", lexer_.error());
             return false;
         }
 
@@ -228,7 +237,6 @@ bool glslx::Parser::ParseSource(std::string_view source) {
                 if (ast_->version) {
                     fatal("multiple version directives are not allowed");
                     return false;
-#
                 }
                 auto *directive = ast_->make<ast_version_directive>();
                 if (!directive) {
@@ -278,7 +286,12 @@ bool glslx::Parser::ParseSource(std::string_view source) {
 
         global_vector<top_level_t> items;
         if (!ParseTopLevel(items)) {
-            return false;
+            fatal("unexpected token: %s", token_text()); // only sticks if no callee reported yet
+            // resync without consuming the sync token: the loop-top Read overwrites it
+            if (!recover_or_stop(false)) {
+                return false;
+            }
+            continue;
         }
 
         if (is_type(eTokType::Semicolon)) {
@@ -404,29 +417,71 @@ bool glslx::Parser::ParseSource(std::string_view source) {
 
 bool glslx::Parser::next() {
     lexer_.Read(tok_, true);
-    if (is_type(eTokType::Eof)) {
-        fatal("premature end of file");
+    tok_loc_ = lexer_.token_location();
+    if (lexer_.error()) { // check the lexer error first: on error the token type may be stale
+        fatal_at(lexer_.error_location(), "%s", lexer_.error());
         return false;
     }
-    if (lexer_.error()) {
-        fatal("%s", lexer_.error());
+    if (is_type(eTokType::Eof)) {
+        fatal("premature end of file");
         return false;
     }
     return true;
 }
 
-bool glslx::Parser::expect(const eTokType type) {
-    if (!is_type(type)) {
+const char *glslx::Parser::token_text() const {
+    switch (tok_.type) {
+    case eTokType::Eof:
+        return "end of file";
+    case eTokType::Semicolon:
+        return "';'";
+    case eTokType::Scope_Begin:
+        return "'{'";
+    case eTokType::Scope_End:
+        return "'}'";
+    case eTokType::Identifier:
+        return tok_.as_identifier;
+    case eTokType::Keyword:
+        return g_keywords[int(tok_.as_keyword)].name;
+    case eTokType::Operator:
+        return g_operators[int(tok_.as_operator)].string;
+    case eTokType::Directive:
+        return "a directive";
+    default:
+        return "a literal";
+    }
+}
+
+bool glslx::Parser::expect(const eOperator op) {
+    if (!is_operator(op)) {
+        fatal("expected '%s', got %s", g_operators[int(op)].string, token_text());
         return false;
     }
     return next();
 }
 
-bool glslx::Parser::expect(const eOperator op) {
-    if (!is_operator(op)) {
+// Panic-mode resync: advance to ';' / '}' / EOF without consuming the sync token unless requested.
+bool glslx::Parser::recover(const bool consume_semicolon) {
+    while (!is_type(eTokType::Eof) && !is_type(eTokType::Semicolon) && !is_type(eTokType::Scope_End)) {
+        if (!next()) {
+            return false;
+        }
+    }
+    if (consume_semicolon && is_type(eTokType::Semicolon) && !next()) {
         return false;
     }
-    return next();
+    return !is_type(eTokType::Eof);
+}
+
+bool glslx::Parser::recover_or_stop(const bool consume_semicolon) {
+    if (errors_.size() >= kMaxErrors) {
+        if (!cap_warned_) {
+            cap_warned_ = true;
+            warning("too many errors, parsing aborted");
+        }
+        return false;
+    }
+    return recover(consume_semicolon);
 }
 
 bool glslx::Parser::ParseTopLevel(global_vector<top_level_t> &items) {
@@ -456,6 +511,7 @@ bool glslx::Parser::ParseTopLevel(global_vector<top_level_t> &items) {
 bool glslx::Parser::ParseTopLevelItem(top_level_t &level, top_level_t *continuation) {
     global_vector<top_level_t> items;
     while (!is_builtin() && !is_type(eTokType::Identifier)) {
+        const size_t pos_before = lexer_.position();
         { // check EOF
             const token_t &tok = lexer_.Peek();
             if (tok.type == eTokType::Eof) {
@@ -557,6 +613,11 @@ bool glslx::Parser::ParseTopLevelItem(top_level_t &level, top_level_t *continuat
             }
         } else {
             items.push_back(item);
+        }
+
+        if (lexer_.position() == pos_before) { // no progress: the token can't start any top-level construct
+            fatal("unexpected token: %s", token_text());
+            return false;
         }
     }
 
@@ -1055,32 +1116,46 @@ bool glslx::Parser::is_vector_type(const ast_type *type) {
            btype->type == eKeyword::K_uvec2 || btype->type == eKeyword::K_uvec3 || btype->type == eKeyword::K_uvec4;
 }
 
-void CHECK_FORMAT_STRING(2, 3) glslx::Parser::warning(_Printf_format_string_ const char *fmt, ...) {
-    const char *file_name = lexer_.file().empty() ? file_name_ : lexer_.file().data();
+void glslx::Parser::report(const location_t &loc, const char *kind, const char *fmt, va_list va) {
+    const bool is_error = strcmp(kind, "error") == 0;
+    if (is_error) {
+        if (errors_.size() >= kMaxErrors) {
+            return;
+        }
+        // a failure unwinding through fallback parsers can refatal at the same token; keep the first
+        if (!error_locs_.empty() && error_locs_.back().same_position(loc)) {
+            return;
+        }
+    }
+
+    const char *file_name = loc.file.empty() ? file_name_ : loc.file.c_str();
     char *banner = nullptr;
-    const int banner_len = allocfmt(&banner, "%s:%zu:%zu: warning: ", file_name, lexer_.line(), lexer_.column());
+    const int banner_len = allocfmt(&banner, "%s:%lld:%zu: %s: ", file_name, loc.line, loc.col, kind);
     if (banner_len == -1) {
-        error_ = "Out of memory";
+        if (is_error) {
+            error_ = "out of memory";
+        }
         return;
     }
 
     char *message = nullptr;
-    va_list va;
-    va_start(va, fmt);
     const int message_len = allocvfmt(&message, fmt, va);
     if (message_len == -1) {
-        va_end(va);
-        error_ = "Out of memory";
+        free(banner);
+        if (is_error) {
+            error_ = "out of memory";
+        }
         return;
     }
-    va_end(va);
 
     // concatenate
     char *concat = ast_->alloc.allocator.allocate(banner_len + message_len + 1);
     if (!concat) {
         free(banner);
         free(message);
-        error_ = "Out of memory";
+        if (is_error) {
+            error_ = "out of memory";
+        }
         return;
     }
 
@@ -1089,54 +1164,44 @@ void CHECK_FORMAT_STRING(2, 3) glslx::Parser::warning(_Printf_format_string_ con
     free(banner);
     free(message);
 
-    warnings_.push_back(concat);
     const bool inserted = ast_->str.Insert(concat);
     if (!inserted) {
-        warnings_.back() = *ast_->str.Find(concat);
+        const char *interned = *ast_->str.Find(concat);
         ast_->alloc.allocator.deallocate(concat, banner_len + message_len + 1);
+        concat = const_cast<char *>(interned);
+    }
+
+    if (is_error) {
+        if (errors_.empty()) {
+            error_ = concat;
+        }
+        errors_.push_back(concat);
+        error_locs_.push_back(loc);
+    } else {
+        warnings_.push_back(concat);
     }
 }
 
-void CHECK_FORMAT_STRING(2, 3) glslx::Parser::fatal(_Printf_format_string_ const char *fmt, ...) {
-    const char *file_name = lexer_.file().empty() ? file_name_ : lexer_.file().data();
-    char *banner = nullptr;
-    const int banner_len = allocfmt(&banner, "%s:%zu:%zu: error: ", file_name, lexer_.line(), lexer_.column());
-    if (banner_len == -1) {
-        error_ = "Out of memory";
-        return;
-    }
-
-    char *message = nullptr;
+void CHECK_FORMAT_STRING(2, 3) glslx::Parser::warning(_Printf_format_string_ const char *fmt, ...) {
     va_list va;
     va_start(va, fmt);
-    const int message_len = allocvfmt(&message, fmt, va);
-    if (message_len == -1) {
-        va_end(va);
-        error_ = "Out of memory";
-        return;
-    }
+    report(tok_loc_, "warning", fmt, va);
     va_end(va);
+}
 
-    // concatenate
-    char *concat = ast_->alloc.allocator.allocate(banner_len + message_len + 1);
-    if (!concat) {
-        free(banner);
-        free(message);
-        error_ = "Out of memory";
-        return;
-    }
+void CHECK_FORMAT_STRING(2, 3) glslx::Parser::fatal(_Printf_format_string_ const char *fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    report(tok_loc_, "error", fmt, va);
+    va_end(va);
+}
 
-    memcpy(concat, banner, banner_len);
-    memcpy(concat + banner_len, message, message_len + 1);
-    free(banner);
-    free(message);
-
-    error_ = concat;
-    const bool inserted = ast_->str.Insert(concat);
-    if (!inserted) {
-        error_ = *ast_->str.Find(concat);
-        ast_->alloc.allocator.deallocate(concat, banner_len + message_len + 1);
-    }
+void CHECK_FORMAT_STRING(3, 4) glslx::Parser::fatal_at(
+    const location_t &loc, _Printf_format_string_ const char *fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    report(loc, "error", fmt, va);
+    va_end(va);
 }
 
 glslx::ast_constant_expression *glslx::Parser::Evaluate(ast_expression *expression) {
@@ -1188,6 +1253,9 @@ glslx::ast_constant_expression *glslx::Parser::Evaluate(ast_expression *expressi
         }
     } else if (expression->type == eExprType::BitNot) {
         ast_expression *operand = Evaluate(static_cast<ast_unary_expression *>(expression)->operand);
+        if (!operand) {
+            return nullptr;
+        }
         switch (operand->type) {
         case eExprType::IntConstant:
             return ast_->make<ast_int_constant>(~IVAL(operand));
@@ -1210,8 +1278,20 @@ glslx::ast_constant_expression *glslx::Parser::Evaluate(ast_expression *expressi
             case eOperator::multiply:
                 return ast_->make<ast_int_constant>(IVAL(lhs) * IVAL(rhs));
             case eOperator::divide:
+                if (IVAL(rhs) == 0) {
+                    fatal("division by zero in constant expression");
+                    return nullptr;
+                }
+                if (IVAL(lhs) == INT32_MIN && IVAL(rhs) == -1) {
+                    fatal("integer overflow in constant expression");
+                    return nullptr;
+                }
                 return ast_->make<ast_int_constant>(IVAL(lhs) / IVAL(rhs));
             case eOperator::modulus:
+                if (IVAL(rhs) == 0) {
+                    fatal("division by zero in constant expression");
+                    return nullptr;
+                }
                 return ast_->make<ast_int_constant>(IVAL(lhs) % IVAL(rhs));
             case eOperator::plus:
                 return ast_->make<ast_int_constant>(IVAL(lhs) + IVAL(rhs));
@@ -1255,8 +1335,16 @@ glslx::ast_constant_expression *glslx::Parser::Evaluate(ast_expression *expressi
             case eOperator::multiply:
                 return ast_->make<ast_uint_constant>(UVAL(lhs) * UVAL(rhs));
             case eOperator::divide:
+                if (UVAL(rhs) == 0) {
+                    fatal("division by zero in constant expression");
+                    return nullptr;
+                }
                 return ast_->make<ast_uint_constant>(UVAL(lhs) / UVAL(rhs));
             case eOperator::modulus:
+                if (UVAL(rhs) == 0) {
+                    fatal("division by zero in constant expression");
+                    return nullptr;
+                }
                 return ast_->make<ast_uint_constant>(UVAL(lhs) % UVAL(rhs));
             case eOperator::plus:
                 return ast_->make<ast_uint_constant>(UVAL(lhs) + UVAL(rhs));
@@ -1424,8 +1512,12 @@ glslx::ast_constant_expression *glslx::Parser::Evaluate(ast_expression *expressi
             if (builtin->type == eKeyword::K_float) {
                 if (expr->parameters.size() != 1) {
                     fatal("single argument expected");
+                    return nullptr;
                 }
                 auto *param = Evaluate(expr->parameters[0]);
+                if (!param) {
+                    return nullptr;
+                }
                 switch (param->type) {
                 case eExprType::IntConstant:
                     return ast_->make<ast_float_constant>(float(IVAL(param)));
@@ -1446,7 +1538,11 @@ glslx::ast_constant_expression *glslx::Parser::Evaluate(ast_expression *expressi
     } else if (expression->type == eExprType::ArraySpecifier) {
         auto *arr_specifier = static_cast<ast_array_specifier *>(expression);
         for (int i = 0; i < int(arr_specifier->expressions.size()); ++i) {
-            arr_specifier->expressions[i] = Evaluate(arr_specifier->expressions[i]);
+            ast_expression *value = Evaluate(arr_specifier->expressions[i]);
+            if (!value) {
+                return nullptr;
+            }
+            arr_specifier->expressions[i] = value;
         }
         return expression;
     } else {
@@ -1463,7 +1559,7 @@ glslx::ast_builtin *glslx::Parser::ParseBuiltin() {
     }
 
     if (!g_keywords[int(tok_.as_keyword)].is_typename) {
-        fatal("exprected typename");
+        fatal("expected typename");
         return nullptr;
     }
 
@@ -1504,7 +1600,11 @@ template <typename T> T *glslx::Parser::ParseBlock(const char *type) {
     global_vector<top_level_t> items;
     while (!is_type(eTokType::Scope_End)) {
         if (!ParseTopLevel(items)) {
-            return nullptr;
+            fatal("unexpected token: %s", token_text());
+            if (!recover_or_stop(true)) {
+                return nullptr;
+            }
+            continue;
         }
         if (!next()) {
             return nullptr;
@@ -1614,11 +1714,10 @@ glslx::ast_function *glslx::Parser::ParseFunction(const top_level_t &parse) {
             } else if (is_operator(eOperator::bracket_begin)) {
                 parameter->flags |= eVariableFlags::Array;
                 while (is_operator(eOperator::bracket_begin)) {
-                    ast_constant_expression *array_size = ParseArraySize();
-                    if (!array_size) {
+                    parameter->array_sizes.push_back(ParseArraySize());
+                    if (error_) { // unsized arrays are allowed and don't set an error
                         return nullptr;
                     }
-                    parameter->array_sizes.push_back(array_size);
                 }
             } else {
                 if (is_builtin()) {
@@ -1663,7 +1762,10 @@ glslx::ast_function *glslx::Parser::ParseFunction(const top_level_t &parse) {
         return nullptr;
     }
 
-    if (expect(eOperator::bracket_begin)) {
+    if (is_operator(eOperator::bracket_begin)) { // predicate: `[[...]]` function attribute follows
+        if (!next()) {
+            return nullptr;
+        }
         if (!expect(eOperator::bracket_begin)) {
             return nullptr;
         }
@@ -1715,7 +1817,11 @@ glslx::ast_function *glslx::Parser::ParseFunction(const top_level_t &parse) {
         while (!is_type(eTokType::Scope_End)) {
             ast_statement *statement = ParseStatement();
             if (!statement) {
-                return nullptr;
+                fatal("unexpected token: %s", token_text());
+                if (!recover_or_stop(true)) {
+                    return nullptr;
+                }
+                continue;
             }
             function->statements.push_back(statement);
             if (!next()) { // skip ';'
@@ -2118,7 +2224,7 @@ glslx::ast_expression *glslx::Parser::ParseUnaryPrefix(const Bitmask<eEndConditi
     } else if (condition == eEndCondition::Bracket) {
         return nullptr;
     }
-    fatal("syntax error");
+    fatal("unexpected token: %s", token_text());
     return nullptr;
 }
 
@@ -2215,20 +2321,17 @@ glslx::ast_statement *glslx::Parser::ParseStatement() {
                 } else if (strcmp(tok_.as_identifier, "dependency_length") == 0) {
                     ctrl_flow.attributes |= eCtrlFlowAttribute::DependencyLength;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                     if (!expect(eOperator::parenthesis_begin)) {
-                        fatal("expected '('");
                         return nullptr;
                     }
                     if (!is_type(eTokType::Const_int)) {
-                        fatal("expected const int");
+                        fatal("expected an integer literal, got %s", token_text());
                         return nullptr;
                     }
                     ctrl_flow.dependency_length = tok_.as_int;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 } else if (strcmp(tok_.as_identifier, "flatten") == 0) {
@@ -2240,111 +2343,94 @@ glslx::ast_statement *glslx::Parser::ParseStatement() {
                 } else if (strcmp(tok_.as_identifier, "min_iterations") == 0) {
                     ctrl_flow.attributes |= eCtrlFlowAttribute::MinIterations;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                     if (!expect(eOperator::parenthesis_begin)) {
-                        fatal("expected '('");
                         return nullptr;
                     }
                     if (!is_type(eTokType::Const_int)) {
-                        fatal("expected const int");
+                        fatal("expected an integer literal, got %s", token_text());
                         return nullptr;
                     }
                     ctrl_flow.min_iterations = tok_.as_int;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 } else if (strcmp(tok_.as_identifier, "max_iterations") == 0) {
                     ctrl_flow.attributes |= eCtrlFlowAttribute::MaxIterations;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                     if (!expect(eOperator::parenthesis_begin)) {
-                        fatal("expected '('");
                         return nullptr;
                     }
                     if (!is_type(eTokType::Const_int)) {
-                        fatal("expected const int");
+                        fatal("expected an integer literal, got %s", token_text());
                         return nullptr;
                     }
                     ctrl_flow.max_iterations = tok_.as_int;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 } else if (strcmp(tok_.as_identifier, "iteration_multiple") == 0) {
                     ctrl_flow.attributes |= eCtrlFlowAttribute::IterationMultiple;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                     if (!expect(eOperator::parenthesis_begin)) {
-                        fatal("expected '('");
                         return nullptr;
                     }
                     if (!is_type(eTokType::Const_int)) {
-                        fatal("expected const int");
+                        fatal("expected an integer literal, got %s", token_text());
                         return nullptr;
                     }
                     ctrl_flow.iteration_multiple = tok_.as_int;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 } else if (strcmp(tok_.as_identifier, "peel_count") == 0) {
                     ctrl_flow.attributes |= eCtrlFlowAttribute::PeelCount;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                     if (!expect(eOperator::parenthesis_begin)) {
-                        fatal("expected '('");
                         return nullptr;
                     }
                     if (!is_type(eTokType::Const_int)) {
-                        fatal("expected const int");
+                        fatal("expected an integer literal, got %s", token_text());
                         return nullptr;
                     }
                     ctrl_flow.peel_count = tok_.as_int;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 } else if (strcmp(tok_.as_identifier, "partial_count") == 0) {
                     ctrl_flow.attributes |= eCtrlFlowAttribute::PartialCount;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                     if (!expect(eOperator::parenthesis_begin)) {
-                        fatal("expected '('");
                         return nullptr;
                     }
                     if (!is_type(eTokType::Const_int)) {
-                        fatal("expected const int");
+                        fatal("expected an integer literal, got %s", token_text());
                         return nullptr;
                     }
                     ctrl_flow.partial_count = tok_.as_int;
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 }
                 if (!next()) {
-                    fatal("premature end of file");
                     return nullptr;
                 }
                 if (is_operator(eOperator::comma)) {
                     if (!next()) {
-                        fatal("premature end of file");
                         return nullptr;
                     }
                 }
             } else {
-                fatal("invalid attribute");
+                fatal("invalid control flow attribute: %s", token_text());
                 return nullptr;
             }
         }
@@ -2405,7 +2491,11 @@ glslx::ast_compound_statement *glslx::Parser::ParseCompoundStatement() {
     while (!is_type(eTokType::Scope_End)) {
         ast_statement *next_statement = ParseStatement();
         if (!next_statement) {
-            return nullptr;
+            fatal("unexpected token: %s", token_text());
+            if (!recover_or_stop(true)) {
+                return nullptr;
+            }
+            continue;
         }
         statement->statements.push_back(next_statement);
         if (!next()) { // skip ';'
@@ -2496,6 +2586,9 @@ glslx::ast_switch_statement *glslx::Parser::ParseSwitchStatement(const Bitmask<e
                     return nullptr;
                 }
                 ast_constant_expression *value = Evaluate(case_label->condition);
+                if (!value) {
+                    return nullptr;
+                }
 
                 long long label_value;
                 // TODO: Add other explicit types (uint64_t etc.)
@@ -2601,6 +2694,9 @@ glslx::ast_declaration_statement *glslx::Parser::ParseDeclarationStatement(const
     while (is_operator(eOperator::bracket_begin)) {
         is_array = true;
         array_sizes.insert(begin(array_sizes), ParseArraySize());
+        if (error_) { // unsized arrays are allowed and don't set an error
+            return nullptr;
+        }
         if (!next()) { // skip ']'
             return nullptr;
         }
@@ -2780,7 +2876,7 @@ glslx::ast_ext_jump_statement *glslx::Parser::ParseExtJumpStatement() {
         return nullptr;
     }
     if (!is_type(eTokType::Semicolon)) {
-        fatal("expected semicolon after discard statement");
+        fatal("expected semicolon after '%s' statement", g_keywords[int(statement->keyword)].name);
         return nullptr;
     }
     return statement;

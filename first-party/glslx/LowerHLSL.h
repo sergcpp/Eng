@@ -8,6 +8,8 @@
 namespace glslx {
 struct byteaddress_buf_t {
     const char *name;
+    const ast_interface_block *block = nullptr;
+    ast_variable *var = nullptr; // synthetic identifier emitted when the access base isn't named `name`
 };
 
 int Calc_TypeAlignment(const ast_type *type, bool scalar_layout = false);
@@ -26,6 +28,28 @@ const ast_type *Evaluate_HLSLMethodResultType(const TrUnit *tu, const ast_method
 class LowerHLSL {
     TrUnit *tu_ = nullptr;
     global_vector<byteaddress_buf_t> bufs_;
+    // Access anchors keyed by resolved variable (block fields + named block instances), not by
+    // name: instances (`buffer B { int x; } i; i.x`) carry a different identifier than the emitted
+    // buffer, and a user variable may collide with a field name.
+    struct buf_anchor_t {
+        const ast_variable *variable;
+        int buf_index;
+    };
+    global_vector<buf_anchor_t> buf_anchors_;
+
+    int Find_BufferAnchorIndex(const ast_variable *variable) const {
+        for (const buf_anchor_t &anchor : buf_anchors_) {
+            if (anchor.variable == variable) {
+                return anchor.buf_index;
+            }
+        }
+        return -1;
+    }
+
+    ast_variable *Buffer_EmitVar(int buf_index, const ast_variable *base_var) {
+        const byteaddress_buf_t &buf = bufs_[buf_index];
+        return strcmp(base_var->name, buf.name) != 0 ? buf.var : const_cast<ast_variable *>(base_var);
+    }
     int temp_index_ = 0;
     int local_size_[3] = { 1, 1, 1 };
     bool local_size_scanned_ = false;

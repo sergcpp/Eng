@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdarg>
 #include <memory>
 
 #if defined(_MSC_VER)
@@ -33,14 +34,20 @@ class Parser {
     Lexer lexer_;
     std::string_view source_;
     token_t tok_;
+    location_t tok_loc_;
     global_vector<scope> scopes_;
     global_vector<const char *> warnings_;
+    global_vector<const char *> errors_;
+    global_vector<location_t> error_locs_;
+    bool cap_warned_ = false;
     const char *error_ = nullptr;
     const char *file_name_ = nullptr;
 
     global_vector<ast_function_call *> function_calls_;
 
     static bool strnil(const char *str) { return !str || !*str; }
+
+    static constexpr size_t kMaxErrors = 32;
 
     enum class eEndCondition { Semicolon, Parenthesis, Bracket, Colon, Comma };
 
@@ -57,6 +64,7 @@ class Parser {
 
     [[nodiscard]] const TrUnit *internal_ast() const { return ast_.get(); }
     [[nodiscard]] Span<const char *> warnings() { return warnings_; }
+    [[nodiscard]] Span<const char *> errors() { return errors_; }
     [[nodiscard]] const char *error() const { return error_; }
 
   protected:
@@ -80,8 +88,12 @@ class Parser {
     };
 
     bool next();
-    bool expect(eTokType type);
     bool expect(eOperator op);
+
+    bool recover(bool consume_semicolon);
+    bool recover_or_stop(bool consume_semicolon);
+
+    [[nodiscard]] const char *token_text() const;
 
     ast_global_variable *AddHiddenGlobal(eKeyword type, const char *name, Bitmask<eVariableFlags> flags = {},
                                          eStorage storage = eStorage::In, ePrecision precision = ePrecision::None);
@@ -114,8 +126,10 @@ class Parser {
 
     static bool is_vector_type(const ast_type *type);
 
+    void report(const location_t &loc, const char *kind, const char *fmt, va_list va);
     void warning(_Printf_format_string_ const char *fmt, ...) CHECK_FORMAT_STRING(2, 3);
     void fatal(_Printf_format_string_ const char *fmt, ...) CHECK_FORMAT_STRING(2, 3);
+    void fatal_at(const location_t &loc, _Printf_format_string_ const char *fmt, ...) CHECK_FORMAT_STRING(3, 4);
 
     ast_constant_expression *Evaluate(ast_expression *expression);
 

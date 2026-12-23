@@ -1,5 +1,6 @@
 #include "Lexer.h"
 
+#include <cerrno>
 #include <climits>
 
 namespace glslx {
@@ -56,6 +57,7 @@ glslx::Lexer::Lexer(MultiPoolAllocator<char> &alloc, std::string_view source) : 
 
 void glslx::Lexer::ReadSingle(token_t &out) {
     out.string_mem.clear();
+    tok_loc_ = loc_;
 
     if (position() == source_.size()) {
         out.type = eTokType::Eof;
@@ -83,6 +85,10 @@ void glslx::Lexer::ReadSingle(token_t &out) {
 
         std::string numeric;
         ReadNumeric(is_octal, is_hex, numeric);
+        if (is_hex && numeric.empty()) {
+            set_error("invalid numeric literal");
+            return;
+        }
         if (position() != source_.size() && at() == '.') {
             is_float = true;
             is_octal = false;
@@ -108,7 +114,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 is_float = true;
                 is_octal = false;
             } else {
-                error_ = "Invalid numeric literal";
+                set_error("invalid numeric literal");
                 return;
             }
         }
@@ -128,13 +134,13 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             } else if (at() == 's' || at() == 'S') {
                 if (is_float) {
-                    error_ = "Invalid use of suffix on literal";
+                    set_error("invalid use of suffix on literal");
                     return;
                 }
                 is_short = true;
             } else if ((at() == 'u' && at(1) == 's') || (at() == 'U' && at(1) == 'S')) {
                 if (is_float) {
-                    error_ = "Invalid use of suffix on literal";
+                    set_error("invalid use of suffix on literal");
                     return;
                 }
                 is_short = true;
@@ -142,7 +148,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             } else if ((at() == 'u' && at(1) == 'l') || (at() == 'U' && at(1) == 'L')) {
                 if (is_float) {
-                    error_ = "Invalid use of suffix on literal";
+                    set_error("invalid use of suffix on literal");
                     return;
                 }
                 is_long = true;
@@ -150,25 +156,25 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             } else if (at() == 'u' || at() == 'U') {
                 if (is_float) {
-                    error_ = "Invalid use of suffix on literal";
+                    set_error("invalid use of suffix on literal");
                     return;
                 }
                 is_unsigned = true;
             } else if (at() == 'l' || at() == 'L') {
                 if (is_float) {
-                    error_ = "Invalid use of suffix on literal";
+                    set_error("invalid use of suffix on literal");
                     return;
                 }
                 is_long = true;
             } else {
-                error_ = "Invalid numeric literal";
+                set_error("invalid numeric literal");
                 return;
             }
             loc_.advance();
         }
 
         if (is_hex && (is_half || is_float || is_double)) {
-            error_ = "Invalid numeric literal";
+            set_error("invalid numeric literal");
             return;
         }
 
@@ -178,7 +184,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             char *end;
             out.as_half = strtof(numeric.data(), &end);
             if (end == numeric.data()) {
-                error_ = "Invalid numeric literal";
+                set_error("invalid numeric literal");
                 return;
             }
         } else if (is_float) {
@@ -186,7 +192,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             char *end;
             out.as_float = strtof(numeric.data(), &end);
             if (end == numeric.data()) {
-                error_ = "Invalid numeric literal";
+                set_error("invalid numeric literal");
                 return;
             }
         } else if (is_double) {
@@ -194,7 +200,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             char *end;
             out.as_double = strtod(numeric.data(), &end);
             if (end == numeric.data()) {
-                error_ = "Invalid numeric literal";
+                set_error("invalid numeric literal");
                 return;
             }
         } else if (is_unsigned) {
@@ -204,20 +210,24 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 if (value <= USHRT_MAX) {
                     out.as_ushort = uint16_t(value);
                 } else {
-                    error_ = "Literal needs more than 16-bits";
+                    set_error("literal needs more than 16-bits");
                 }
             } else if (is_long) {
                 out.type = eTokType::Const_ulong;
+                errno = 0;
                 const unsigned long long value = strtoull(numeric.data(), nullptr, base);
-                // TODO: Check if it actually fits
-                out.as_ulong = uint64_t(value);
+                if (errno == ERANGE) {
+                    set_error("literal needs more than 64-bits");
+                } else {
+                    out.as_ulong = uint64_t(value);
+                }
             } else {
                 out.type = eTokType::Const_uint;
                 const unsigned long long value = strtoull(numeric.data(), nullptr, base);
                 if (value <= UINT_MAX) {
                     out.as_uint = uint32_t(value);
                 } else {
-                    error_ = "Literal needs more than 32-bits";
+                    set_error("literal needs more than 32-bits");
                 }
             }
         } else {
@@ -227,13 +237,17 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 if (value >= SHRT_MIN && value <= SHRT_MAX) {
                     out.as_short = int16_t(value);
                 } else {
-                    error_ = "Literal needs more than 16-bits";
+                    set_error("literal needs more than 16-bits");
                 }
             } else if (is_long) {
                 out.type = eTokType::Const_long;
+                errno = 0;
                 const long long value = strtoll(numeric.data(), nullptr, base);
-                // TODO: Check if it actually fits
-                out.as_long = int64_t(value);
+                if (errno == ERANGE) {
+                    set_error("literal needs more than 64-bits");
+                } else {
+                    out.as_long = int64_t(value);
+                }
             } else {
                 out.type = eTokType::Const_int;
                 const long long value = strtoll(numeric.data(), nullptr, base);
@@ -244,7 +258,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                     if (value <= UINT_MAX) {
                         out.as_int = int32_t(uvalue);
                     } else {
-                        error_ = "Literal needs more than 32-bits";
+                        set_error("literal needs more than 32-bits");
                     }
                 }
             }
@@ -273,7 +287,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
         }
 
         if (chars.empty()) {
-            error_ = "Expected directive";
+            set_error("expected directive");
             return;
         }
 
@@ -287,7 +301,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             std::string digits;
             ReadNumeric(false, false, digits);
             if (digits.empty()) {
-                error_ = "Expected version number in #version directive";
+                set_error("expected version number in #version directive");
                 return;
             }
 
@@ -310,7 +324,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 } else if (compat_chars == "es") {
                     out.as_directive.as_version.type = eVerType::ES;
                 } else {
-                    error_ = "Invalid profile in #version directive";
+                    set_error("invalid profile in #version directive");
                     return;
                 }
             }
@@ -327,14 +341,14 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             }
             if (extension.empty()) {
-                error_ = "Expected extension name in #extension directive";
+                set_error("expected extension name in #extension directive");
                 return;
             }
 
             SkipWhitespace();
 
             if (at() != ':') {
-                error_ = "Expected ':' in #extension directive";
+                set_error("expected ':' in #extension directive");
                 return;
             }
 
@@ -348,7 +362,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             }
             if (behavior.empty()) {
-                error_ = "Expected behavior in #extension directive";
+                set_error("expected behavior in #extension directive");
             }
 
             if (behavior == "enable") {
@@ -360,7 +374,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             } else if (behavior == "disable") {
                 out.as_directive.as_extension.behavior = eExtBehavior::Disable;
             } else {
-                error_ = "Unexpected behavior in #extension directive";
+                set_error("unexpected behavior in #extension directive");
                 return;
             }
 
@@ -375,7 +389,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             std::string line;
             ReadNumeric(false, false, line);
             if (line.empty()) {
-                error_ = "Empty #line directive";
+                set_error("empty #line directive");
                 return;
             }
 
@@ -391,7 +405,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                     loc_.advance();
                 }
                 if (at() != '\"') {
-                    error_ = "Expected closing \"";
+                    set_error("expected closing \"");
                     return;
                 }
                 loc_.advance();
@@ -405,12 +419,12 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             }
             if (error.empty()) {
-                error_ = "Empty #error directive";
+                set_error("empty #error directive");
                 return;
             }
 
             out.string_mem.assign(error.data(), error.data() + error.length() + 1);
-            error_ = out.string_mem.data();
+            set_error(out.string_mem.data());
         } else if (chars == "pragma") {
             out.type = eTokType::Directive;
             out.as_directive.type = eDirType::Pragma;
@@ -423,7 +437,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             }
             if (pragma_name.empty()) {
-                error_ = "Expected name in #pragma directive";
+                set_error("expected name in #pragma directive");
                 return;
             }
 
@@ -461,14 +475,14 @@ void glslx::Lexer::ReadSingle(token_t &out) {
                 loc_.advance();
             }
             if (warning.empty()) {
-                error_ = "Empty #warning directive";
+                set_error("empty #warning directive");
                 return;
             }
 
             out.string_mem.assign(warning.data(), warning.data() + warning.length() + 1);
             out.as_directive.as_warning.argument = out.string_mem.data();
         } else {
-            error_ = "Unsupported directive";
+            set_error("unsupported directive");
             return;
         }
     } else {
@@ -671,7 +685,7 @@ void glslx::Lexer::ReadSingle(token_t &out) {
             out.as_operator = eOperator::questionmark;
             break;
         default:
-            error_ = "Invalid character encountered";
+            set_error("invalid character encountered");
             return;
         }
         if (out.type == eTokType::Operator) {

@@ -116,7 +116,9 @@ int main(int argc, char *argv[]) {
                                          preprocessor_config);
         preprocessed_source = preprocessor.Process();
         if (!preprocessor.error().empty()) {
-            printf("Failed to preprocess shader: %s\n", preprocessor.error().data());
+            for (const std::string_view &err : preprocessor.errors()) {
+                fprintf(stderr, "Failed to preprocess shader: %.*s\n", int(err.size()), err.data());
+            }
             return -1;
         }
     }
@@ -160,8 +162,16 @@ int main(int argc, char *argv[]) {
 
         glslx::Parser parser(final_source, input_name);
         std::unique_ptr<glslx::TrUnit> tu = parser.Parse(tu_type);
+        for (const char *warning : parser.warnings()) {
+            fprintf(stderr, "%s\n", warning);
+        }
         if (!tu) {
-            printf("Failed to parse shader: %s\n", parser.error() ? parser.error() : "unknown error");
+            for (const char *error : parser.errors()) {
+                fprintf(stderr, "Failed to parse shader: %s\n", error);
+            }
+            if (parser.errors().size() == 0) {
+                fprintf(stderr, "Failed to parse shader: %s\n", parser.error() ? parser.error() : "unknown error");
+            }
             return -1;
         }
 
@@ -183,11 +193,11 @@ int main(int argc, char *argv[]) {
             std::ofstream out_file(output_name, std::ios::binary);
             std::string error;
             if (!glslx::Write_HLSL(tu.get(), out_file, {}, &error)) {
-                printf("Failed to write HLSL: %s\n", error.c_str());
+                fprintf(stderr, "Failed to write HLSL: %s\n", error.c_str());
                 return -1;
             }
         } else {
-            printf("Unsupported target %s\n", target);
+            fprintf(stderr, "Unsupported target %s\n", target);
         }
     }
 

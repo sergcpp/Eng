@@ -1058,9 +1058,9 @@ void test_parser() {
         require_fatal(tr_unit == nullptr);
 
         require(parser->warnings().size() == 2);
-        require(strcmp(parser->warnings()[0], "line_directive.glsl:42:14: warning: 1111") == 0);
-        require(strcmp(parser->warnings()[1], "path/to\\file.glsl:43:14: warning: 2222") == 0);
-        require(strcmp(parser->error(), "path/to\\file.glsl:44:12: error: 3333") == 0);
+        require(strcmp(parser->warnings()[0], "line_directive.glsl:42:1: warning: 1111") == 0);
+        require(strcmp(parser->warnings()[1], "path/to\\file.glsl:43:1: warning: 2222") == 0);
+        require(strcmp(parser->error(), "path/to\\file.glsl:44:1: error: 3333") == 0);
     }
     { // errors after #line are reported with the mapped file and line
         static const char source[] = "#line 7 \"mapped.glsl\"\n"
@@ -1083,7 +1083,131 @@ void test_parser() {
         require(tr_unit == nullptr);
         tr_unit = test_serialize(tr_unit.get());
         require_fatal(tr_unit == nullptr);
-        require(strcmp(parser->error(), "first_character_invalid.glsl:1:1: error: Invalid character encountered") == 0);
+        require(strcmp(parser->error(), "first_character_invalid.glsl:1:1: error: invalid character encountered") == 0);
+    }
+    { // invalid unary in constant expression must be reported, not crash
+        static const char source[] = "const int x = ~(-true);\n";
+
+        auto parser = std::make_unique<Parser>(source, "const_fold_invalid_unary.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(parser->error() != nullptr);
+        require(strstr(parser->error(), "invalid operation in constant expression") != nullptr);
+    }
+    { // division by zero in constant expression
+        static const char source[] = "void main() {\n    float arr[1 / 0];\n}\n";
+
+        auto parser = std::make_unique<Parser>(source, "const_div_zero.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strstr(parser->error(), "division by zero in constant expression") != nullptr);
+    }
+    { // INT_MIN / -1 overflow in constant expression
+        static const char source[] = "const int x = 2147483648 / -1;\n";
+
+        auto parser = std::make_unique<Parser>(source, "const_div_overflow.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strstr(parser->error(), "integer overflow in constant expression") != nullptr);
+    }
+    { // constructor call without arguments in constant expression
+        static const char source[] = "const float x = float();\n";
+
+        auto parser = std::make_unique<Parser>(source, "const_empty_ctor.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strstr(parser->error(), "single argument expected") != nullptr);
+    }
+    { // malformed hex literal
+        static const char source[] = "void main() {\n    int x = 0x;\n}\n";
+
+        auto parser = std::make_unique<Parser>(source, "bad_hex_literal.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strstr(parser->error(), "invalid numeric literal") != nullptr);
+    }
+    { // 64-bit integer literal overflow
+        static const char source[] = "void main() {\n    uint64_t x = 18446744073709551616ul;\n}\n";
+
+        auto parser = std::make_unique<Parser>(source, "bad_int64_literal.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strstr(parser->error(), "literal needs more than 64-bits") != nullptr);
+    }
+    { // unsized array function parameter
+        static const char source[] = "void f(float p[]) {\n"
+                                     "    p[0] = 1.0;\n"
+                                     "}\n"
+                                     "void main() {\n"
+                                     "    float a[2];\n"
+                                     "    f(a);\n"
+                                     "}\n";
+
+        auto parser = std::make_unique<Parser>(source, "unsized_array_param.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require_fatal(tr_unit != nullptr);
+
+        tr_unit = test_clone(tr_unit.get());
+        tr_unit = test_serialize(tr_unit.get());
+
+        std::stringstream ss;
+        WriterGLSL().Write(tr_unit.get(), ss);
+        require(ss.str() == source);
+    }
+    { // expect() reports the mismatching token
+        static const char source[] = "void main() {\n    [[unroll]\n}\n";
+
+        auto parser = std::make_unique<Parser>(source, "expect_token.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strcmp(parser->error(), "expect_token.glsl:3:1: error: expected ']', got '}'") == 0);
+    }
+    { // the catch-all reports the offending token
+        static const char source[] = "void main() {\n    int x = ;\n}\n";
+
+        auto parser = std::make_unique<Parser>(source, "unexpected_token.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(strcmp(parser->error(), "unexpected_token.glsl:2:13: error: unexpected token: ';'") == 0);
+    }
+    { // statement-level resync reports multiple errors
+        static const char source[] = "void main() {\n"
+                                     "    int x = ;\n"
+                                     "    int y = ;\n"
+                                     "}\n";
+
+        auto parser = std::make_unique<Parser>(source, "multi_error.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(parser->errors().size() == 2);
+        require(strcmp(parser->errors()[0], "multi_error.glsl:2:13: error: unexpected token: ';'") == 0);
+        require(strcmp(parser->errors()[1], "multi_error.glsl:3:13: error: unexpected token: ';'") == 0);
+        require(strcmp(parser->error(), parser->errors()[0]) == 0);
+    }
+    { // top-level resync continues after a failed declaration
+        static const char source[] = "int a = ;\n"
+                                     "float b;\n"
+                                     "void main() {}\n";
+
+        auto parser = std::make_unique<Parser>(source, "toplevel_resync.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(parser->errors().size() == 1);
+        require(strcmp(parser->errors()[0], "toplevel_resync.glsl:1:9: error: unexpected token: ';'") == 0);
+    }
+    { // error cap
+        std::string source = "void main() {\n";
+        for (int i = 0; i < 40; ++i) {
+            source += "    int x = ;\n";
+        }
+        source += "}\n";
+
+        auto parser = std::make_unique<Parser>(source, "error_cap.glsl");
+        std::unique_ptr<TrUnit> tr_unit = parser->Parse(eTrUnitType::Compute);
+        require(tr_unit == nullptr);
+        require(parser->errors().size() == 32);
+        require(parser->warnings().size() == 1);
+        require(strstr(parser->warnings()[0], "too many errors, parsing aborted") != nullptr);
     }
     { // arrayness of redeclared block
         static const char source[] = "in gl_PerVertex {\n"
